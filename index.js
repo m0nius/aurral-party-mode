@@ -1900,9 +1900,22 @@ const wrap=f=>async c=>{
 export default {
  search:searchBridges,
  async test(c){
-  if(powerState(c)?.on===false)return {message:"Standby available. Start the engine in Party Mode to check connectivity."}
-  if(!c.settings?.sidecar)return {message:'Party Engine off · native mode. Use Preview to check bridge selection.'}
-  const s=await engine({...c,user:{id:0}},'/status')
+  if(!c.settings?.sidecar)return {message:'Party Engine off · native mode.'}
+  if(!pairKey(c))throw Error('Save the contents of pair.key under Party Engine pairing code first.')
+  let files
+  try{files=fs.readdirSync(c.dataFolder)}catch{throw Error('Cannot read the Party Mode data folder. Check permissions.')}
+  if(!files.includes('standby72'))throw Error('Standby marker missing. Check the engine container and shared /party-state mount.')
+  const awake=files.some(name=>{
+   const id=/^([1-9]\d*)-awake72\.json$/.exec(name)?.[1]
+   return id&&powerState({...c,user:{id}})?.on
+  })
+  if(!awake)return {message:'Standby detected. Open Party Mode → Start engine, wait 10 seconds, then test again. Pairing not yet verified.'}
+  let s
+  try{s=await engine({...c,user:{id:0}},'/status')}
+  catch(e){
+   if(e.message.includes('403'))throw Error('Pairing rejected. Check that the saved code matches pair.key.')
+   throw Error('Cannot reach party-engine:3020. Check the engine log and shared Docker network. '+(e.cause?.code||e.message))
+  }
   return {message:'Engine connected · Music readable: '+Boolean(s.music)+' · Guests: '+Boolean(s.guests)+' · Last.fm configured: '+Boolean(s.online)}
  },
  events:{'playback.changed':c=>{const until=Date.now()+8700;return serial(c,()=>tick({...c,until,event:'playback.changed'},c))}},

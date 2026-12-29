@@ -2,7 +2,7 @@
   "id": "party-mode",
   "name": "Party Mode",
   "api": 2,
-  "version": "0.7.7-beta.1",
+  "version": "0.7.8-beta.1",
   "description": "Schedule playlists, match transitions and host guest requests.",
   "requires": [
     "homePages",
