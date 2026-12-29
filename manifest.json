@@ -1,0 +1,251 @@
+{
+  "id": "party-mode",
+  "name": "Party Mode",
+  "api": 2,
+  "version": "0.5.0-beta.2",
+  "description": "Playlist-Wechsel, Smart Insert und moderierte Musikwünsche im lokalen Netz.",
+  "requires": [
+    "homePages",
+    "pages",
+    "actionResults",
+    "actionForms",
+    "userAccess",
+    "playbackEvents",
+    "playerControl"
+  ],
+  "userAccess": true,
+  "uses": [
+    "Aurral Player und ausgewählte Playlists",
+    "Optionaler Party-Dienst im lokalen Docker-Netz"
+  ],
+  "pages": {
+    "home": {
+      "title": "Party Mode",
+      "page": "home"
+    }
+  },
+  "events": [
+    "playback.changed"
+  ],
+  "actions": [
+    {
+      "id": "source",
+      "target": "playlist",
+      "label": "Party · Ausgangsplaylist vorbereiten"
+    },
+    {
+      "id": "target",
+      "target": "playlist",
+      "label": "Party · Ziel vorbereiten"
+    },
+    {
+      "id": "transition",
+      "target": "page",
+      "label": "Wechsel planen",
+      "fields": [
+        {
+          "key": "mode",
+          "type": "select",
+          "label": "Übergang",
+          "default": "smart",
+          "options": [
+            {
+              "value": "smart",
+              "label": "Smart"
+            },
+            {
+              "value": "soft",
+              "label": "Soft"
+            },
+            {
+              "value": "direct",
+              "label": "Direkt"
+            }
+          ]
+        },
+        {
+          "key": "when",
+          "type": "text",
+          "label": "Jetzt, +Minuten, HH:MM, #Songs oder Ende",
+          "default": "Jetzt",
+          "help": "Jetzt nach diesem Song, +30 Minuten, 22:00 Uhr, #3 inkl. laufendem Song oder Ende der Queue."
+        },
+        {
+          "key": "steps",
+          "type": "number",
+          "label": "Smart · maximal 1 bis 3 Brückensongs",
+          "min": 1,
+          "max": 3,
+          "step": 1,
+          "default": 1
+        },
+        {
+          "key": "preview",
+          "type": "boolean",
+          "label": "Nur Vorschau anzeigen",
+          "default": false
+        },
+        {
+          "key": "limit",
+          "type": "number",
+          "label": "Maximale Titelzahl aus B",
+          "min": 1,
+          "max": 196,
+          "step": 1,
+          "default": 196
+        }
+      ]
+    },
+    {
+      "id": "insert",
+      "target": "track",
+      "label": "Smart Insert",
+      "fields": [
+        {
+          "key": "after",
+          "type": "select",
+          "label": "Danach",
+          "default": "return",
+          "options": [
+            {
+              "value": "return",
+              "label": "Zurück zur Queue"
+            },
+            {
+              "value": "radio",
+              "label": "Song-Radio"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "invite",
+      "target": "playlist",
+      "admin": true,
+      "label": "Party · Gästekatalog öffnen"
+    },
+    {
+      "id": "accept",
+      "target": "page",
+      "admin": true,
+      "label": "Wünsche einfügen",
+      "fields": [
+        {
+          "key": "ids",
+          "type": "text",
+          "label": "Titel-IDs in Spielreihenfolge, mit Komma trennen",
+          "required": true
+        },
+        {
+          "key": "after",
+          "type": "select",
+          "label": "Danach",
+          "default": "return",
+          "options": [
+            {
+              "value": "return",
+              "label": "Zurück zur Queue"
+            },
+            {
+              "value": "radio",
+              "label": "Song-Radio"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "close",
+      "target": "page",
+      "admin": true,
+      "label": "Gäste schließen"
+    },
+    {
+      "id": "cancel",
+      "label": "Zeitplan löschen",
+      "target": "page",
+      "admin": false
+    },
+    {
+      "id": "reject",
+      "label": "Ablehnen",
+      "target": "page",
+      "admin": true
+    },
+    {
+      "id": "approve",
+      "label": "Einfügen",
+      "target": "page",
+      "admin": true
+    },
+    {
+      "id": "radio",
+      "label": "Mit Radio",
+      "target": "page",
+      "admin": true
+    },
+    {
+      "id": "saveplan",
+      "label": "Als Vorlage sichern",
+      "target": "page",
+      "admin": false
+    },
+    {
+      "id": "restore",
+      "label": "Vorlage laden",
+      "target": "page",
+      "admin": false
+    }
+  ],
+  "playerControl": true,
+  "settings": [
+    {
+      "key": "sidecar",
+      "label": "Optionalen Party-Container verwenden",
+      "type": "boolean",
+      "default": false,
+      "help": "Nur aktivieren, wenn party-engine im selben Docker-Netz läuft. Nötig für QR-Wünsche und zusätzliche Analyse."
+    },
+    {
+      "key": "timerKey",
+      "label": "Optional · persönlicher Schlüssel für Live-Timer",
+      "type": "password",
+      "help": "Nur für den Gastgeber. Persönlicher API-Key mit Kontorechten, kein Systemschlüssel. Nur für lokale Aurral-Aufrufe."
+    },
+    {
+      "key": "scan",
+      "type": "boolean",
+      "label": "Fehlende Audioeigenschaften lokal ergänzen",
+      "default": true
+    },
+    {
+      "key": "language",
+      "type": "number",
+      "label": "Gewicht der Sprache",
+      "min": 0,
+      "max": 50,
+      "default": 10
+    },
+    {
+      "key": "mood",
+      "type": "number",
+      "label": "Gewicht der Stimmung",
+      "min": 0,
+      "max": 60,
+      "default": 30
+    },
+    {
+      "key": "block",
+      "type": "text",
+      "label": "Gesperrte Künstler, mit Komma trennen"
+    },
+    {
+      "key": "pair",
+      "label": "Optional · Verbindungscode zum Analysedienst",
+      "type": "password",
+      "help": "Falls party-config/pair.key existiert, hier denselben zufälligen Code eintragen."
+    }
+  ],
+  "test": true
+}
