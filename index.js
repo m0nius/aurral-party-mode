@@ -301,7 +301,7 @@ async function invite(c){
  const status=await engine(c,'/status')
  if(!canHost(c,status))throw Error('Host access required.')
  if(status.link)throw Error('Close your existing room first.')
- const songs=(await playlist(c)).filter(t=>allowed(c,t)).slice(0,500).map(t=>({id:t.id,name:title(t),title:t.title,artist:t.artist}))
+ const songs=(c.loadedSongs||await playlist(c)).filter(t=>allowed(c,t)).slice(0,500).map(t=>({id:t.id,name:title(t),title:t.title,artist:t.artist}))
  if(!songs.length)throw Error('No eligible tracks.')
  const s=await engine(c,'/open',{songs})
  return refresh(s.link?'Guest link available in Party Mode.':'Guest access is disabled in Compose.')
@@ -1284,7 +1284,7 @@ async function composeRequests(c,wishes,radio,state,q){
  return {r,send,append,m}
 }
 function workerSupportsInsert(c){
- try{return ['0.7.2','0.7.3','0.7.4','0.7.6','0.7.7'].includes(fs.readFileSync(path.join(c.dataFolder,'worker7.live'),'utf8').trim())}catch{return false}
+ try{return ['0.7.2','0.7.3','0.7.4','0.7.6','0.7.7','0.7.9'].includes(fs.readFileSync(path.join(c.dataFolder,'worker7.live'),'utf8').trim())}catch{return false}
 }
 async function insertRequests(c,wishes,radio){
  const [state,q]=await current(c)
@@ -1505,6 +1505,25 @@ async function automation(c){
 function eligibleAuto(s){
  return !s.sending&&!s.warning&&Date.now()-s.created<=26*3600000
 }
+function moveSlot(s,state){
+ if(s.kind==='end'||!state.device?.id||s.device===state.device.id)return
+ s.device=state.device.id
+ s.last=state.track.entryId
+ s.source=[]
+ delete s.pool
+ delete s.prepared
+ delete s.roll
+}
+async function followPlayer(c,list,state){
+ if(!state.device?.id||!state.track?.libraryTrackId)return
+ const moved=list.filter(s=>!s.manual&&eligibleAuto(s)&&s.kind!=='end'&&s.device!==state.device.id)
+ if(!moved.length)return
+ const {owner}=await automation(c)
+ if(!owner)return
+ const live=(await call(owner,'/player/state')).state
+ if(live?.status!=='playing'||live.device?.id!==state.device.id||live.track?.entryId!==state.track.entryId)return
+ for(const s of moved)moveSlot(s,state)
+}
 async function arm(c){
  const check=await automation(c)
  if(!check.owner)throw Error(check.reason)
@@ -1513,7 +1532,8 @@ async function arm(c){
  const list=readPlan(c)
  let n=0
  for(const s of list){
-  if(!eligibleAuto(s)||s.device!==state.device.id)continue
+  if(!eligibleAuto(s)||s.kind==='end'&&s.device!==state.device.id)continue
+  moveSlot(s,state)
   s.personal=!!personal(c);s.manual=false;delete s.problem;n++
  }
  if(!n)throw Error('No eligible slots on this player. Check expired or unconfirmed commands.')
@@ -1529,7 +1549,7 @@ function schedulerMessage(c,state,slots,check){
  if(['one','smart'].includes(state.repeatMode))return 'Turn off single-track repeat.'
  const last=load(c,'lastEvent',{})
  const seen=last.entry===state.track.entryId&&last.device===state.device?.id
- if(slots.length&&slots.every(t=>t.device!==state.device?.id))return 'Different player · edit and save a slot to bind it to this player.'
+ if(slots.length&&slots.every(t=>t.device!==state.device?.id))return slots.every(t=>t.kind==='end')?'Queue end belongs to the original player.':'Waiting for player sync · Enable timers to move eligible slots.'
  if(ticket(c)&&liveWorker(c))return 'Personal timer active · playback events and 6-second checks.'
  if(!seen)return 'No event for this track yet. Check playback.changed in Plugin settings. Last event '+(last.at?timeLabel(last.at):'never')+'.'
  if(slots.some(s=>s.manual&&!s.warning))return 'Host verified. Use Enable timers to activate pending manual slots.'
@@ -1576,6 +1596,7 @@ async function tick(c,state){
  const list=readPlan(c)
  if(!list.length)return
  const prior=JSON.stringify(list)
+ await followPlayer(c,list,state).catch(()=>{})
  const due=dueSlots(list,state)
  if(prior!==JSON.stringify(list))writePlan(c,list)
  if(!inserting&&!due.length)await prepareLocal(c,list,state,false).catch(()=>{})
@@ -1631,7 +1652,7 @@ function prefs(c){
 }
 async function makeSlot(c,v,state,q){
  const source=nextTracks(q,state)
- const songs=(await playlist(c)).filter(t=>allowed(c,t)).slice(0,196)
+ const songs=(c.loadedSongs||await playlist(c)).filter(t=>allowed(c,t)).slice(0,196)
  if(!songs.length)throw Error('No eligible tracks.')
  return {...trigger(v),key:c.itemId||randomUUID(),created:Date.now(),name:c.playlist.name,id:String(c.playlist.id),
   steps:clamp(Number(v.steps)||2,1,3),mode:v.mode||'smart',limit:itemLimit(c),
@@ -1639,7 +1660,10 @@ async function makeSlot(c,v,state,q){
   priority:c.userSettings?.priority||'clock',last:state?.track?.entryId,device:state?.device?.id}
 }
 async function submit(c,v,preview=false){
- const [state,q]=await current(c)
+ const scheduled=!preview&&['clock','delay','count','end'].includes(v.timing)
+ if(scheduled)trigger(v)
+ const [[state,q],loadedSongs,verified]=await Promise.all([current(c),playlist(c),scheduled?automation(c):null])
+ c={...c,loadedSongs}
  if(!state?.track?.libraryTrackId&&!preview&&['now','end'].includes(v.timing))throw Error('Start a local track first.')
  remember(c,state)
  const s=await makeSlot(c,v,state,q)
@@ -1663,9 +1687,16 @@ async function submit(c,v,preview=false){
  }
  if(list.length>=30&&!list.some(t=>t.key===s.key))throw Error('Remove a pending slot first (30 maximum).')
  if(!state?.device?.id||!state?.track?.entryId||state.track.isPreview)throw Error('Start a full track before scheduling.')
- await prepareTags(c,s,state).catch(()=>{})
- await autoFind(c,s,state).catch(()=>{})
- const check=await automation(c)
+ const old=list.find(x=>x.key===s.key&&String(x.id)===s.id)
+ const reuse=old&&old.mode===s.mode&&old.songs.length===s.songs.length&&old.songs.every((t,i)=>t.id===s.songs[i].id)
+ if(reuse){
+  s.songs.forEach((t,i)=>{if(old.songs[i].f)t.f={...old.songs[i].f,...t.f}})
+  if(old.device===s.device&&old.last===s.last)s.pool=old.pool
+ }else{
+  await prepareTags(c,s,state).catch(()=>{})
+  await autoFind(c,s,state).catch(()=>{})
+ }
+ const check=verified||await automation(c)
  if(check.owner)delegate(c)
  s.personal=!!personal(c)
  s.manual=!check.owner&&(!check.retry||!!personal(c))
@@ -1677,7 +1708,7 @@ async function submit(c,v,preview=false){
  writePlan(c,list)
  if(c.itemId)discard(c,c.itemId)
  save(c,'lastTarget',{name:s.name,id:s.id,songs:s.songs})
- if(s.kind==='clock'&&!s.manual&&state.status==='playing'&&!due.length&&!protectedRun(c,state)&&!['one','smart'].includes(state.repeatMode))await prepareClock({...c,until:Date.now()+4500},list,state).catch(()=>{})
+ if(s.kind==='clock'&&(!s.personal||s.at-Date.now()<15000)&&!s.manual&&state.status==='playing'&&!due.length&&!protectedRun(c,state)&&!['one','smart'].includes(state.repeatMode))await prepareClock({...c,until:Date.now()+4500},list,state).catch(()=>{})
  if(state.status==='playing'&&due.length&&!protectedRun(c,state)&&!['one','smart'].includes(state.repeatMode)){
   const winner=due.find(x=>!x.manual&&!x.warning)||s
   if(check.owner&&!winner.manual&&winner.key===s.key){
@@ -1774,7 +1805,7 @@ function slotOrder(a,b){
 }
 function scheduleRow(t,state,active){
  const mismatch=t.device&&state?.device?.id!==t.device
- const status=Date.now()-t.created>26*3600000?'Expired · play manually':t.sending?'Check queue before retrying':t.warning||(t.problem&&(t.manual?'Manual · confirm · ':'')+t.problem)||(t.kind==='end'&&state?.isShuffleEnabled||['one','smart'].includes(state?.repeatMode)?'Turn off shuffle or repeat':mismatch?'Waiting for original player':t.dueAt?(t.manual?'Ready · confirm':'Due · waiting for boundary'):t.manual?'Confirm when due':'Automatic')
+ const status=Date.now()-t.created>26*3600000?'Expired · play manually':t.sending?'Check queue before retrying':t.warning||(t.problem&&(t.manual?'Manual · confirm · ':'')+t.problem)||(t.kind==='end'&&state?.isShuffleEnabled||['one','smart'].includes(state?.repeatMode)?'Turn off shuffle or repeat':mismatch?(t.kind==='end'?'Waiting for original queue':'Waiting for player sync'):t.dueAt?(t.manual?'Ready · confirm':'Due · waiting for boundary'):t.manual?'Confirm when due':'Automatic')
  return {id:t.key,title:clip(t.name),label:clip(slotLabel(t),120),detail:clip((t.order?'#'+t.order+' in line · ':'')+status+' · '+t.mode+' · '+Math.min(t.songs.length,t.limit||196)+' tracks',290),
   actions:[active?button('preview','Preview'):button('run','Play next'),button('edit',active?'Close editor':'Edit'),button('remove','Remove')]}
 }
