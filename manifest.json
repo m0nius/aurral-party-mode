@@ -2,8 +2,8 @@
   "id": "party-mode",
   "name": "Party Mode",
   "api": 2,
-  "version": "0.6.0-beta.6",
-  "description": "Plan sets, preview musical bridges and handle overlapping requests without interrupting the current song.",
+  "version": "0.7.3-beta.1",
+  "description": "Schedule playlists, match transitions and host guest requests.",
   "requires": [
     "homePages",
     "pages",
@@ -19,7 +19,8 @@
     "Playback and selected playlists",
     "Optional companion on the local Docker network",
     "Optional short local audio samples through the Aurral player API",
-    "Opt-in ListenBrainz metadata and public discovery playlists"
+    "Opt-in ListenBrainz metadata and public discovery playlists",
+    "Optional personal timers via encrypted, short-lived Party Engine access"
   ],
   "pages": {
     "home": {
@@ -164,88 +165,6 @@
       "label": "Fade next"
     },
     {
-      "id": "schedule",
-      "target": "page",
-      "label": "Schedule playlist",
-      "fields": [
-        {
-          "type": "select",
-          "key": "timing",
-          "label": "Start",
-          "options": [
-            {
-              "value": "clock",
-              "label": "At a specific time"
-            },
-            {
-              "value": "delay",
-              "label": "In a few minutes"
-            },
-            {
-              "value": "count",
-              "label": "After a number of tracks"
-            },
-            {
-              "value": "end",
-              "label": "After the current queue’s last track"
-            },
-            {
-              "value": "now",
-              "label": "After this track"
-            }
-          ],
-          "default": "clock"
-        },
-        {
-          "key": "amount",
-          "label": "Time, minutes or track count",
-          "type": "text",
-          "placeholder": "22:30, 30 or 3",
-          "help": "Use Berlin time (24 h). Counts include the playing track. Leave blank for queue end or after this track."
-        },
-        {
-          "type": "select",
-          "key": "mode",
-          "label": "Transition",
-          "options": [
-            {
-              "value": "smart",
-              "label": "Smart"
-            },
-            {
-              "value": "soft",
-              "label": "Soft"
-            },
-            {
-              "value": "direct",
-              "label": "Direct"
-            }
-          ],
-          "default": "smart"
-        },
-        {
-          "type": "select",
-          "key": "steps",
-          "label": "Smart bridge length",
-          "options": [
-            {
-              "value": "1",
-              "label": "1 track"
-            },
-            {
-              "value": "2",
-              "label": "Up to 2"
-            },
-            {
-              "value": "3",
-              "label": "Up to 3"
-            }
-          ],
-          "default": "2"
-        }
-      ]
-    },
-    {
       "id": "preview",
       "target": "page",
       "label": "Preview transition"
@@ -264,16 +183,25 @@
       "id": "syncBrainz",
       "target": "page",
       "label": "Sync ListenBrainz"
+    },
+    {
+      "id": "smartOrder",
+      "label": "Smart order",
+      "target": "page",
+      "confirm": {
+        "title": "Queue top requests?",
+        "message": "Queue up to ten top-voted requests, ordered by musical fit. Other requests stay pending."
+      }
     }
   ],
   "playerControl": true,
   "settings": [
     {
       "key": "sidecar",
-      "label": "Use the optional Party Engine",
+      "label": "Party Engine",
       "type": "boolean",
       "default": false,
-      "help": "Requires party-engine on the same Docker network. Enables guest requests and additional analysis."
+      "help": "Enable guest rooms, deeper analysis and optional personal timers. Requires the private NAS service."
     },
     {
       "key": "guestHosts",
@@ -284,31 +212,9 @@
     },
     {
       "key": "timerKey",
-      "label": "Automatic timers · host personal API key",
+      "label": "Optional fallback · single host API key",
       "type": "password",
-      "help": "Only for one designated listener. Use that listener’s personal key, never a system key. This grants account permissions. Manual scheduling needs no key."
-    },
-    {
-      "key": "scan",
-      "type": "boolean",
-      "label": "Analyze missing audio features locally",
-      "default": true
-    },
-    {
-      "key": "language",
-      "type": "number",
-      "label": "Language weight",
-      "min": 0,
-      "max": 50,
-      "default": 10
-    },
-    {
-      "key": "mood",
-      "type": "number",
-      "label": "Mood weight",
-      "min": 0,
-      "max": 60,
-      "default": 30
+      "help": "For plugin-only automation. Leave blank when using personal timers. Never use a system key."
     },
     {
       "key": "block",
@@ -325,83 +231,38 @@
   "test": true,
   "personalSettings": [
     {
+      "key": "personalTimer",
+      "type": "password",
+      "label": "Personal timer API key · Party Engine",
+      "help": "Optional. Scheduling, using Smart Insert or enabling timers gives your paired engine encrypted access to your account for up to 26 hours. Clear this key and reopen Party Mode to disconnect. Use only a trusted NAS."
+    },
+    {
       "key": "matchStart",
-      "label": "Match the first track to the current vibe",
+      "label": "Match the opening track",
       "type": "boolean",
       "default": true,
       "help": "Smart fade can move one matching track to the front. The rest keep their order."
     },
     {
-      "key": "limit",
-      "type": "number",
-      "label": "Maximum tracks per playlist",
-      "default": 196,
-      "min": 1,
-      "max": 196,
-      "step": 1
-    },
-    {
       "key": "samples",
       "type": "boolean",
-      "label": "Measure short audio samples",
+      "label": "Analyze audio for transitions",
       "default": true,
-      "help": "Uses local FFmpeg for individual transition candidates. Caches measurements and selected music tags per listener."
-    },
-    {
-      "key": "priority",
-      "type": "select",
-      "label": "When two slots are due together",
-      "default": "clock",
-      "options": [
-        {
-          "label": "Fixed clock time first",
-          "value": "clock"
-        },
-        {
-          "label": "Minutes and track counts first",
-          "value": "relative"
-        }
-      ]
+      "help": "Short samples in Aurral and deeper analysis in the optional engine. Previously cached data stays available."
     },
     {
       "key": "manual",
       "type": "boolean",
-      "label": "Always ask before playing a timed slot",
+      "label": "Confirm scheduled changes manually",
       "default": false,
       "help": "Without a matching automation key, scheduled slots always wait for your confirmation."
     },
     {
-      "key": "strength",
-      "type": "select",
-      "label": "Energy direction",
-      "default": "smooth",
-      "options": [
-        {
-          "label": "Follow the destination",
-          "value": "smooth"
-        },
-        {
-          "label": "Build energy",
-          "value": "rise"
-        },
-        {
-          "label": "Wind down",
-          "value": "cool"
-        }
-      ]
-    },
-    {
       "key": "listenbrainz",
-      "label": "Use ListenBrainz tags for smart transitions",
+      "label": "ListenBrainz tags",
       "type": "boolean",
       "default": false,
       "help": "Compare tags on both sides of a transition using recording IDs. No username or listening history required."
-    },
-    {
-      "key": "lbSource",
-      "type": "text",
-      "label": "ListenBrainz username or public playlist URL",
-      "help": "Optional. Use Sync in Party Mode after saving. Never enter a token."
     }
   ]
 }
