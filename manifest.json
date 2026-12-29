@@ -2,7 +2,7 @@
   "id": "party-mode",
   "name": "Party Mode",
   "api": 2,
-  "version": "0.7.5-beta.1",
+  "version": "0.7.7-beta.1",
   "description": "Schedule playlists, match transitions and host guest requests.",
   "requires": [
     "homePages",
@@ -22,7 +22,7 @@
     "Optional short local audio samples through the Aurral player API",
     "Opt-in ListenBrainz metadata and public discovery playlists",
     "Optional personal timers via encrypted, short-lived Party Engine access",
-    "MusicBrainz metadata on demand using two tags",
+    "Automatic MusicBrainz genre lookup for Smart Fade previews and schedules",
     "Aurral search queries matched locally against saved bridge suggestions"
   ],
   "pages": {
@@ -241,10 +241,10 @@
     },
     {
       "key": "matchStart",
-      "label": "Match the opening track",
+      "label": "Choose a matching first song",
       "type": "boolean",
       "default": true,
-      "help": "Smart fade can move one matching track to the front. The rest keep their order."
+      "help": "Off keeps the first playable song, even if recently played. Bridge tracks may still come before it."
     },
     {
       "key": "samples",

@@ -189,7 +189,7 @@ function quickView(c,e){
  const sections=[{type:'links',id:'choices-'+e.token,items}]
  const spec=inputSpec[e.timing]
  const label={draft:'Save for later',now:'Play next',end:'Schedule at queue end'}[e.timing]||(e.scheduled?'Save changes':'Schedule playlist')
- const status=e.timing==='draft'?'Inactive until you schedule it.':e.timing==='now'?'Starts after the current track.':c.userSettings?.manual||!timerAvailable(c)?'Manual confirmation required when due.':'Automatic for the linked listener only.'
+ const status=e.timing==='draft'?'Inactive until you schedule it.':e.timing==='now'?'Starts after the current track.':c.userSettings?.manual||!timerAvailable(c)?'Manual confirmation required when due.' :e.timing==='clock'?(personal(c)?'First playlist track at Berlin time. May interrupt playback.':'First playlist track at the next song boundary at or after Berlin time.'):'Automatic for the linked listener only.'
  const summary=({smart:'Smart · up to '+e.steps,soft:'Soft mix',direct:'Direct'})[e.mode]
  if(spec){
   sections.push({type:'form',id:'apply-'+e.token+'-'+e.timing+'-'+e.revision,title:spec[0],detail:status,actionId:'slot',submitLabel:label,
@@ -198,6 +198,7 @@ function quickView(c,e){
   sections.push({type:'links',id:'finish-'+e.token,items:[{id:'apply',title:summary,detail:status,actions:[opt('apply',e.timing,label)]}]})
  }
  if(e.preview)sections.push({type:'links',title:'Preview',detail:'First five tracks · no change to playback',items:trackRows(e.preview.songs.slice(0,5),[],'quick')})
+ if(e.preview)sections.push(...newMusic(c,[]))
  header.actions.unshift(opt('peek','preview','Preview'))
  return {header,sections}
 }
@@ -225,6 +226,7 @@ async function quickAction(c){
   const [state,q]=await current(ctx)
   const s=await makeSlot(ctx,{...e,timing:'now'},state,q)
   const m=await calculate(ctx,s,state)
+  await autoFind(ctx,s,state).catch(()=>{})
   e.preview={...m,key:s.key,at:Date.now()}
  }else if(Object.hasOwn(groups,p.option)){
   if(!groups[p.option].some(([v])=>v===p.value))stale()
@@ -252,7 +254,6 @@ async function quickAction(c){
  return refresh(note||(p.option==='peek'?'Preview ready.':p.option==='change'?'Playlist selection':e.name))
 }
 async function slot(c){
- if(c.sectionId==="find74")return findNew(c)
  if(c.payload?.checkLocal)return checkLocal(c)
  if(c.payload?.power)return powerAction(c)
  if(c.payload?.insertReturn)return finishInsert(c)
@@ -612,56 +613,94 @@ async function enrich(c,items){
  }
 }
 function finderData(c){
- return lbOn(c)?load(c,'finder74',null):null
+ return lbOn(c)?load(c,'finder76',null):null
 }
 function finderRows(c){
- const data=finderData(c)
- return (data?.rows||[]).filter(t=>!t.local&&allowed(c,t))
+ return (finderData(c)?.rows||[]).filter(t=>!t.local&&allowed(c,t))
 }
 function newMusic(c,slots){
- if(!lbOn(c))return [textSection('New bridge tracks','Enable ListenBrainz tags under Settings → My plugins → Party Mode. No profile required.')]
  const data=finderData(c)
- const store=load(c,'lbTags',{}),map=load(c,'lbMap',{})
- function hint(list){
-  for(const t of list){
-   const labels=store[t.mbid||map[t.id+'|'+identity(t)]]?.labels||[]
-   const g=genres({f:{...t.f,lbTags:labels}})[0]
-   if(g)return g
-  }
-  return ''
+ if(!lbOn(c))return []
+ const active=new Set(slots.filter(x=>x.mode==='smart').map(x=>String(x.id)))
+ const preview=load(c,'quick6',null)
+ if(preview?.mode==='smart'&&preview.preview)active.add(String(preview.id))
+ const saved=load(c,'preview6',null)
+ if(saved&&Date.now()-saved.at<3600000&&saved.destination)active.add(String(saved.destination))
+ if(!data||!active.size)return []
+ const items=[]
+ for(const plan of data.plans.filter(p=>active.has(p.id))){
+  const rows=finderRows(c).filter(t=>plan.ids.includes(t.mbid)).slice(0,3)
+  for(const t of rows)items.push({id:'mb-'+t.mbid,title:clip(t.artist+' — '+t.title),detail:clip(plan.from+' → '+plan.to+' · '+plan.name,200),label:'New bridge'})
+  if(!rows.length&&plan.message)items.push({id:'note-'+items.length,title:clip(plan.name),detail:plan.message})
  }
- const target=slots.find(s=>s.mode==='smart')||load(c,'lastTarget',null)
- const field=(key,label,value,placeholder)=>({type:'text',key,label,required:true,placeholder,...(value?{default:value}:{})})
- const form={type:'form',id:'find74',actionId:'slot',title:'New bridge tracks',detail:'Find recordings by two genre or mood tags. Only these tags go to MusicBrainz. Check the suggested tags before searching.',submitLabel:'Find new tracks',fields:[field('from','From',hint(recent(c))||data?.from,'techno'),field('to','To',hint(target?.songs||[])||data?.to,'hip hop')]}
- if(!data)return [form]
- const rows=finderRows(c)
- const title=clip(data.from+' → '+data.to,100)
- const actions=[{id:'slot',label:'Check library',payload:{checkLocal:true}}]
- const items=[{id:'verify74',title,detail:data.rows.filter(t=>t.local).length+' verified in Library · '+rows.length+' unconfirmed',actions}]
- for(const [i,t] of rows.slice(0,15).entries())items.push({id:'mb'+i,title:clip(t.artist+' — '+t.title),detail:'Search Aurral for “bridge '+(i+1)+'” or the song title',label:'New candidate'})
- return [form,{type:'links',title:'Discovery results',detail:rows.length?'Search “party bridge” in Aurral for the first five tracks. Use Add to Library there, then Check library here.':'No new matches. Try broader tags or a crossover genre such as hip house.',items}]
+ if(!items.length)return []
+ const unique=[...new Map(items.map(t=>[t.id,t])).values()].slice(0,5)
+ const available=unique.some(t=>t.id.startsWith('mb-'))
+ return [{type:'links',id:'bridge-picks',title:'New bridge tracks',detail:available?'Search “party bridge” in Aurral to add a track. Check library after it is indexed.':'Your scheduled transitions still use available library tracks.',items:unique},
+ ...(available?[{type:'links',title:'After import',items:[{id:'verify76',title:'Library availability',actions:[{id:'slot',label:'Check library',payload:{checkLocal:true}}]}]}]:[])]
 }
 function searchBridges(input){
  const c=configured(input),q=words(c.query)
  if(!lbOn(c)||q.length<3)return []
  const rows=[...new Map([...finderRows(c),...(lbSaved(c)?.rows||[]).filter(t=>!t.local&&allowed(c,t))].map(t=>[t.mbid,t])).values()]
  const match=/^bridge (\d{1,2})$/.exec(q)
- const picks=match?[rows[Number(match[1])-1]].filter(Boolean):q==='party bridge'?rows:rows.filter(t=>words(t.artist+' '+t.title).includes(q))
+ const picks=match?[rows[Number(match[1])-1]].filter(Boolean):q.startsWith('party bridge ')?rows.filter(t=>q.slice(13).split(' ').includes(t.mbid)):q==='party bridge'?rows:rows.filter(t=>words(t.artist+' '+t.title).includes(q))
  return picks.slice(0,5).map(({title,artist,mbid})=>({type:'track',id:mbid,title,artist,mbid}))
 }
-async function findNew(c){
- if(!lbOn(c)||!c.userApi)throw Error('Enable ListenBrainz tags first.')
- const [from,to]=['from','to'].map(k=>genreKey(c.values?.[k]))
- if(![from,to].every(v=>/^[\p{L}\p{N} &]{2,40}$/u.test(v)))throw Error('Enter two short genre or mood tags.')
+function genreVote(c,list,weights){
+ const cache=load(c,'lbTags',{}),map=load(c,'lbMap',{}),counts=new Map()
+ for(const [i,t] of list.entries()){
+  const info=cache[t.mbid||map[t.id+'|'+identity(t)]]
+  const labels=genres({f:{...t.f,lbTags:info?.labels||t.f?.lbTags,lbGenres:info?.genres||t.f?.lbGenres}})
+  for(const g of labels)if(familyMap.has(g)||hybridGenres.has(g))counts.set(g,(counts.get(g)||0)+(weights?.[i]??1))
+ }
+ return [...counts].sort((a,b)=>b[1]-a[1])[0]?.[0]
+}
+async function autoFind(c,s,state){
+ if(s.mode!=='smart'||!lbOn(c)||!c.userApi)return
+ const h=historyFor(c,state),src=sample(s.source||[],4),dest=sample(s.songs,6)
+ const old=finderData(c)||{plans:[],rows:[]}
+ const id=String(s.id),at=Date.now()
+ const measured=load(c,'measurements',{})
+ for(const t of [...h,...dest,...src])t.f={...measured[JSON.stringify([t.id,identity(t)])],...t.f}
+ const from=genreVote(c,h,[6,2.5,1.5])||genreVote(c,src),to=genreVote(c,dest)
+ const plan={id,from,to,name:s.name,at,ids:[]}
+ let rows=[]
+ const cached=old.plans.find(p=>p.from===from&&p.to===to&&p.ids.length&&at-p.at<3600000)
+ if(!from||!to)plan.message='Missing genre tags on one side. Local matching stays active.'
+ else if(cached)rows=old.rows.filter(r=>cached.ids.includes(r.mbid))
+ else{
+  try{rows=await findNew(c,from,to)}
+  catch(e){plan.message=clip(e.message,150)+' · Local matching stays active.'}
+  if(!rows.length&&!plan.message)plan.message='No cross-genre recordings found for '+from+' → '+to+'.'
+ }
+ if(!rows.length&&from&&to){
+  const tags=load(c,'lbTags',{})
+  rows=(lbSaved(c)?.rows||[]).filter(t=>{
+   const candidate={f:{lbTags:tags[t.mbid]?.labels}}
+   return [from,to].every(g=>{const gap=genreGap(candidate,{f:{genre:g}});return gap!==null&&gap<=.35})
+  })
+  if(rows.length)delete plan.message
+ }
+ const skip=new Set([...h,...s.songs,...src].map(identity))
+ rows=rows.filter(t=>!skip.has(identity(t))).slice(0,12)
+ plan.ids=rows.map(t=>t.mbid)
+ const plans=[plan,...old.plans.filter(p=>p.id!==id)].slice(0,8)
+ const keep=new Set(plans.flatMap(p=>p.ids))
+ const all=[...new Map([...old.rows.filter(t=>keep.has(t.mbid)),...rows].map(t=>[t.mbid,t])).values()]
+ save(c,'finder76',{plans,rows:all,at,checked:at})
+}
+async function findNew(c,from,to){
  const group=x=>familyMap.get(x)||x
  const hybrids=[...hybridGenres].filter(([,g])=>group(from)!==group(to)&&g.includes(group(from))&&g.includes(group(to))).map(([k])=>k)
  const term=x=>'tag:"'+x+'"'
  const query=['('+term(from)+' AND '+term(to)+')',...hybrids.map(term)].join(' OR ')
  const last=load(c,'musicQuery74',0)
- if(Date.now()-last<1200)throw Error('Wait a moment before searching again.')
+ const wait=last+1200-Date.now()
+ if(wait>0&&wait<=1200)await new Promise(resolve=>setTimeout(resolve,wait))
  save(c,'musicQuery74',Date.now())
- const response=await fetch('https://musicbrainz.org/ws/2/recording/?fmt=json&limit=40&query='+encodeURIComponent(query),{headers:{Accept:'application/json','User-Agent':'AurralPartyMode/0.7.4 (https://github.com/lklynet/aurral)'},redirect:'error',signal:AbortSignal.timeout(6000)})
- if(!response.ok)throw Error('MusicBrainz unavailable. Try again later.')
+ const response=await fetch('https://musicbrainz.org/ws/2/recording/?fmt=json&limit=40&query='+encodeURIComponent(query),{headers:{Accept:'application/json','User-Agent':'AurralPartyMode/0.7.6 (https://github.com/lklynet/aurral)'},redirect:'error',signal:AbortSignal.timeout(2600)})
+ if(!response.ok)throw Error('MusicBrainz HTTP '+response.status)
  const list=new Map()
  for(const x of (await response.json()).recordings||[]){
   const mbid=lbUUID(x.id),artist=(x['artist-credit']||[]).map(a=>(a.name||a.artist?.name||'')+(a.joinphrase||'')).join('').trim()
@@ -670,8 +709,7 @@ async function findNew(c){
   if(!list.has(identity(t)))list.set(identity(t),t)
  }
  const rows=list.size?await lbResolve(c,[...list.values()]):[]
- save(c,'finder74',{from,to,rows,checked:Date.now(),at:Date.now()})
- return refresh(rows.filter(t=>!t.local).length+' possible new tracks. See Discovery results.')
+ return rows
 }
 // Suggestions are metadata. Only exact local recording matches enter playback.
 function bridgeIdeas(c,slots){
@@ -718,7 +756,7 @@ function bridgeIdeas(c,slots){
 }
 async function checkLocal(c){
  let count=0
- for(const [k,d] of [['finder74',finderData(c)],['lbDiscovery',lbSaved(c)]]){
+ for(const [k,d] of [['finder76',finderData(c)],['lbDiscovery',lbSaved(c)]]){
   if(!d?.rows.length)continue
   const rows=await lbResolve(c,d.rows)
   const changed=rows.some((r,i)=>r.local?.id!==d.rows[i].local?.id)
@@ -805,8 +843,11 @@ async function prepareTags(c,s,state){
  const pool=await localPicks(c,h,s.songs)
  s.pool=pool
  if(!lbOn(c))return
- const rows=distinct([...h,...sample(s.source,4),...sample(s.songs,5),...pool]).map(t=>({...t,f:{}}))
- await enrich(c,rows)
+ const rows=distinct([...h,...sample(s.source,4),...sample(s.songs,5),...pool]).map(t=>({...t,f:{...t.f}}))
+ await features({...c,userSettings:{...c.userSettings,samples:false}},rows,Date.now())
+ const byId=new Map(rows.map(t=>[t.id,t.f]))
+ for(const t of [...s.songs,...s.source,...h])if(byId.has(t.id))t.f=byId.get(t.id)
+ save(c,"recent",h.slice(0,3))
 }
 // A tempo match cannot establish a connection between unrelated musical styles.
 function compatibleChain(chain,profiles){
@@ -1144,7 +1185,7 @@ async function opening(c,h,tracks,source){
 async function mix(c,slot,state){
  const h=state?.track&&!Number(state.track.libraryTrackId)?[]:historyFor(c,state)
  const limit=slot.limit||itemLimit(c)
- const tracks=distinct(slot.songs).map(t=>({...t})).filter(t=>valid(t)&&allowed(c,t)&&!h.some(x=>x.id===t.id||identity(t)===identity(x)))
+ const tracks=distinct(slot.songs).map(t=>({...t})).filter(t=>valid(t)&&allowed(c,t)).filter((t,i)=>i===0&&slot.mode==="smart"&&c.userSettings?.matchStart===false||!h.some(x=>x.id===t.id||identity(t)===identity(x)))
  if(!tracks.length)throw Error('No eligible tracks left in '+clip(slot.name))
  const src=slot.source||[]
  let lead=[],method=slot.mode
@@ -1243,7 +1284,7 @@ async function composeRequests(c,wishes,radio,state,q){
  return {r,send,append,m}
 }
 function workerSupportsInsert(c){
- try{return ['0.7.2','0.7.3','0.7.4'].includes(fs.readFileSync(path.join(c.dataFolder,'worker7.live'),'utf8').trim())}catch{return false}
+ try{return ['0.7.2','0.7.3','0.7.4','0.7.6','0.7.7'].includes(fs.readFileSync(path.join(c.dataFolder,'worker7.live'),'utf8').trim())}catch{return false}
 }
 async function insertRequests(c,wishes,radio){
  const [state,q]=await current(c)
@@ -1320,7 +1361,7 @@ function latestPreferences(c){
  }
  const lb={listenbrainz:lbOn(c),lbSource:lbOn(c)?lbInput(c):''}
  if(JSON.stringify(load(c,'lbPolicy',null))!==JSON.stringify(lb))save(c,'lbPolicy',lb)
- const pref={priority:c.userSettings?.priority||'clock',manual:Boolean(c.userSettings?.manual)}
+ const pref={matchStart:c.userSettings?.matchStart!==false,priority:c.userSettings?.priority||'clock',manual:Boolean(c.userSettings?.manual)}
  if(JSON.stringify(load(c,'policy6',null))!==JSON.stringify(pref))save(c,'policy6',pref)
 }
 function withPolicy(c,items){
@@ -1392,7 +1433,7 @@ function dueSlots(list,state,now=Date.now()){
    if(s.last)s.remaining=Math.max(1,s.remaining-1)
    s.last=state.track.entryId
   }
-  const eligible=s.kind==='now'||s.kind==='count'&&s.remaining<=1||s.kind==='end'&&s.remaining<=1&&s.tail===Number(state.track.libraryTrackId)||s.at&&s.at<=estimateEnd(state,now)
+  const eligible=s.kind==='now'||s.kind==='count'&&s.remaining<=1||s.kind==='end'&&s.remaining<=1&&s.tail===Number(state.track.libraryTrackId)||s.at&&s.at<=(s.kind==='clock'&&s.personal&&!s.manual?now:estimateEnd(state,now))
   if(eligible){
    s.dueAt??=s.at||now
    s.rank=rank(s)
@@ -1494,6 +1535,38 @@ function schedulerMessage(c,state,slots,check){
  if(slots.some(s=>s.manual&&!s.warning))return 'Host verified. Use Enable timers to activate pending manual slots.'
  return 'Host verified · playback event '+timeLabel(last.at)+' · Berlin time. Transitions start after the current track.'
 }
+function clockStart(m){
+ const songs=m.songs.filter(t=>!t.leadTo)
+ return {...m,songs,protect:1,info:'Scheduled playlist start'}
+}
+async function prepareClock(c,list,state){
+ const now=Date.now(),end=estimateEnd(state,now)
+ const s=list.filter(t=>t.kind==='clock'&&!t.manual&&eligibleAuto(t)&&t.device===state.device.id&&t.at>now&&t.at-now<900000).sort((a,b)=>a.at-b.at)[0]
+ if(!s||s.prepared?.anchor===state.track.entryId||s.roll||(!s.personal&&s.mode!=='smart'))return
+ const {owner}=await automation(c)
+ if(!owner)return
+ const ctx={...owner,userSettings:{...s.preferences,...load(c,'policy6',{}),...load(c,'lbPolicy',{}),samples:false},measureUntil:Date.now()+1000}
+ const m=await calculate(ctx,s,state)
+ s.prepared={anchor:state.track.entryId,key:settingsKey(ctx,s),mix:m}
+ writePlan(c,list)
+ if(s.mode!=='smart'||end<=now||end>=s.at||state.isShuffleEnabled)return
+ const lead=m.songs.filter(t=>t.leadTo)
+ let finish=end
+ for(const [i,t] of lead.entries()){
+  if(!(t.duration>0))break
+  finish+=t.duration
+  if(finish<s.at-1500)continue
+  if(finish>s.at+(s.personal?20000:1500))break
+  const live=(await call(ctx,'/player/state')).state
+  if(live?.track?.entryId!==state.track.entryId||live.device?.id!==s.device||live.status!=='playing'||Math.abs(estimateEnd(live,Date.now())-end)>2500)return
+  const songs=lead.slice(0,i+1)
+  s.roll=true
+  writePlan(c,list)
+  const reply=await call(ctx,'/player/commands',{deviceId:s.device,command:{type:'queue_next',trackIds:songs.map(x=>x.id),label:'Bridge to '+s.name}})
+  if(reply.ok)logSend(c,{...m,songs,protect:songs.length,info:'Before scheduled start'},state)
+  break
+ }
+}
 async function tick(c,state){
  if(c.event==='playback.changed')save(c,'lastEvent',{entry:state.track?.entryId,device:state.device?.id,at:Date.now()})
  if(!state.track?.entryId||state.track.isPreview||!['playing','paused'].includes(state.status)||Date.now()>=c.until)return
@@ -1506,6 +1579,7 @@ async function tick(c,state){
  const due=dueSlots(list,state)
  if(prior!==JSON.stringify(list))writePlan(c,list)
  if(!inserting&&!due.length)await prepareLocal(c,list,state,false).catch(()=>{})
+ if(!inserting&&!due.length&&!['one','smart'].includes(state.repeatMode)&&!protectedRun(c,state))await prepareClock(c,list,state).catch(()=>{})
  if(inserting||!due.length||protectedRun(c,state)||['one','smart'].includes(state.repeatMode))return
  const s=due.find(x=>!(x.kind==='end'&&(state.isShuffleEnabled||state.repeatMode&&state.repeatMode!=='off'))&&!x.manual&&!x.warning&&Date.now()-x.created<=26*3600000)
  if(!s)return
@@ -1514,10 +1588,13 @@ async function tick(c,state){
   const {owner,reason,retry}=await automation(c)
   if(!owner){s.manual=!retry;s.problem=reason;writePlan(c,list);return}
   delete s.problem
-  const ctx={...owner,userSettings:{...s.preferences,...load(c,'lbPolicy',{})},measureUntil:Math.min(Date.now()+1600,c.until-3500)}
-  if(s.mode==="smart"&&ctx.until-Date.now()>5000)await prepareLocal(ctx,[s],state,true).catch(()=>{})
+  const ctx={...owner,userSettings:{...s.preferences,...load(c,'policy6',{}),...load(c,'lbPolicy',{})},measureUntil:Math.min(Date.now()+1600,c.until-3500)}
+  if(s.kind!=='clock'&&s.mode==="smart"&&ctx.until-Date.now()>5000)await prepareLocal(ctx,[s],state,true).catch(()=>{})
   const fast={...ctx,userSettings:{...ctx.userSettings,samples:false}}
-  const m=await calculate(ctx.until-Date.now()<3900?fast:ctx,s,state)
+  const exact=s.kind==='clock'&&s.personal
+  const ready=s.kind==='clock'&&s.prepared&&(s.roll||s.prepared.anchor===state.track.entryId)&&s.prepared.key===settingsKey(fast,s)
+  let m=ready?s.prepared.mix:await calculate(ctx.until-Date.now()<3900?fast:ctx,s,state)
+  if(s.kind==='clock')m=clockStart(m)
   if(ctx.until-Date.now()<1000)throw Error('Player response too slow')
   const live=(await call(ctx,'/player/state')).state
   if(live?.status!=='playing'||live.track?.entryId!==state.track.entryId||live.device?.id!==s.device||(s.kind==='end'&&live.isShuffleEnabled)||['one','smart'].includes(live.repeatMode))return
@@ -1527,6 +1604,13 @@ async function tick(c,state){
   sent=true
   const reply=await call(ctx,'/player/commands',{deviceId:s.device,command:{type:'queue_next',trackIds:ids,label:'Party Mode'}})
   if(!reply.ok)throw Error('Command not confirmed')
+  if(exact){
+   const after=(await call(ctx,'/player/state')).state
+   if(after?.status==='playing'&&after.device?.id===s.device&&after.track?.entryId===live.track.entryId){
+    const advance=await call(ctx,'/player/commands',{deviceId:s.device,command:{type:'next'}})
+    if(!advance.ok)throw Error('Start unconfirmed')
+   }
+  }
   logSend(c,m,state)
   writePlan(c,list.filter(x=>x.key!==s.key))
  }catch(e){
@@ -1559,7 +1643,11 @@ async function submit(c,v,preview=false){
  if(!state?.track?.libraryTrackId&&!preview&&['now','end'].includes(v.timing))throw Error('Start a local track first.')
  remember(c,state)
  const s=await makeSlot(c,v,state,q)
- if(preview)return showPreview(c,await calculate(c,s,state),s.key)
+ if(preview){
+  const m=await calculate(c,s,state)
+  await autoFind(c,s,state).catch(()=>{})
+  return showPreview(c,{...m,destination:s.id},s.key)
+ }
  const list=readPlan(c)
  if(s.kind==='end'){
   if(state.repeatMode&&state.repeatMode!=='off'||state.isShuffleEnabled)throw Error('Turn off shuffle and repeat first.')
@@ -1576,6 +1664,7 @@ async function submit(c,v,preview=false){
  if(list.length>=30&&!list.some(t=>t.key===s.key))throw Error('Remove a pending slot first (30 maximum).')
  if(!state?.device?.id||!state?.track?.entryId||state.track.isPreview)throw Error('Start a full track before scheduling.')
  await prepareTags(c,s,state).catch(()=>{})
+ await autoFind(c,s,state).catch(()=>{})
  const check=await automation(c)
  if(check.owner)delegate(c)
  s.personal=!!personal(c)
@@ -1588,6 +1677,7 @@ async function submit(c,v,preview=false){
  writePlan(c,list)
  if(c.itemId)discard(c,c.itemId)
  save(c,'lastTarget',{name:s.name,id:s.id,songs:s.songs})
+ if(s.kind==='clock'&&!s.manual&&state.status==='playing'&&!due.length&&!protectedRun(c,state)&&!['one','smart'].includes(state.repeatMode))await prepareClock({...c,until:Date.now()+4500},list,state).catch(()=>{})
  if(state.status==='playing'&&due.length&&!protectedRun(c,state)&&!['one','smart'].includes(state.repeatMode)){
   const winner=due.find(x=>!x.manual&&!x.warning)||s
   if(check.owner&&!winner.manual&&winner.key===s.key){
@@ -1598,7 +1688,8 @@ async function submit(c,v,preview=false){
 }
 async function sendNow(c,s,state,append=false){
  if(!state?.track?.entryId||state.track.isPreview||['one','smart'].includes(state.repeatMode))throw Error('Play a full track and turn off repeat one.')
- const m=await calculate(c,s,state)
+ let m=await calculate(c,s,state)
+ if(s.kind==='clock')m=clockStart(m)
  const live=(await call(c,'/player/state')).state
  if(!live?.track||live.track.entryId!==state.track.entryId||state.device?.id!==live.device?.id)throw Error('Player changed. Try again on the current song.')
  const out=result(m.songs,append?'addToQueue':'queueNext',clip(m.name))
@@ -1626,7 +1717,9 @@ async function preview(c){
  const s=readPlan(c).find(t=>t.key===c.itemId)
  if(!s){const d=draftById(c);return submit({...c,playlist:d},{mode:d.mode||'smart',steps:d.steps||2,timing:'now'},true)}
  const state=(await call(c,'/player/state')).state
- return showPreview(c,await calculate(c,s,state),s.key)
+ const m=await calculate(c,s,state)
+ await autoFind(c,s,state).catch(()=>{})
+ return showPreview(c,{...m,destination:s.id},s.key)
 }
 function trackRows(tracks,history=[],prefix='q'){
  const consumed=new Set()
