@@ -2,7 +2,7 @@
   "id": "party-mode",
   "name": "Party Mode",
   "api": 2,
-  "version": "0.6.0-beta.5",
+  "version": "0.6.0-beta.6",
   "description": "Plan sets, preview musical bridges and handle overlapping requests without interrupting the current song.",
   "requires": [
     "homePages",

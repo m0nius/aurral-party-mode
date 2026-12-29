@@ -101,41 +101,133 @@ function draftById(c){
  if(!item)throw Error('Draft no longer available. Refresh Party Mode.')
  return {...item,tracks:[]}
 }
-function slotForm(c,list,rows,editing=null){
- const fixed=editing?.id!=null?String(editing.id):null
- const choices=editing?[['current',editing.name]]:[['none','Choose a playlist…']]
- for(const t of list){
-  if(choices.length===100)break
-  if(String(t.id)!==fixed)choices.push(['id:'+t.id,(t.flow?'Flow · ':'')+t.name])
- }
- const starts=[['draft','Save for later'],['now','Play next'],['count','After tracks'],['delay','In minutes'],['clock','At a specific time'],['end','At queue end']]
- const timing=editing?.kind|| (editing?'clock':'draft')
- const amount=timing==='clock'&&editing.at?timeLabel(editing.at):timing==='delay'?String(Math.max(1,Math.ceil((editing.at-Date.now())/60000))):timing==='count'?String(editing.remaining):''
- const detail=editing?.kind?'Changing a countdown restarts it from the value below. Save for later pauses this slot.':editing?'Select a start and save. This draft stays inactive until you apply the schedule.':'Choose a start now or keep a draft for later.'
- return {type:'form',id:editing?'edit-'+editing.key:'add-'+load(c,'addRevision',rows[0]?.key||'new'),title:editing?clip((editing.kind?'Edit · ':'Schedule · ')+editing.name,120):'Add a playlist',
-  detail,actionId:'slot',submitLabel:editing?'Save changes':'Add playlist',fields:[
-   choose('playlist','Playlist',choices,editing?'current':'none'),
-   choose('timing','Start',starts,timing),
-   {key:'amount',label:'Tracks, minutes or time',type:'text',placeholder:'3, 15 or 22:30',help:'Counts include the current track. Use Berlin time. Leave blank for Play next, queue end or drafts.',default:amount},
-   choose('mode','Transition',[['smart','Smart fade'],['soft','Soft mix'],['direct','Direct']],editing?.mode||'smart'),
-   choose('steps','Smart bridge length',[['1','Up to 1'],['2','Up to 2'],['3','Up to 3']],String(editing?.steps||2))
-  ]}
+function playlistPicker(list,id,title,submitLabel){
+ const choices=[['none','Choose a playlist…'],...list.slice(0,99).map(t=>['id:'+t.id,(t.flow?'Flow · ':'')+t.name])]
+ return {type:'form',id,title,actionId:'slot',submitLabel,fields:[choose('playlist','Playlist',choices,'none')]}
+}
+const groups={
+ timing:[['now','▶ Next'],['end','⏭ Queue end'],['draft','☆ Later'],['count','♫ Tracks'],['delay','◷ Minutes'],['clock','◴ At time']],
+ mode:[['smart','✦ Smart'],['soft','≈ Soft'],['direct','→ Direct']],
+ steps:[['1','Up to 1'],['2','Up to 2'],['3','Up to 3']]
+}
+const inputSpec={
+ count:['Tracks including the current one','3','1 queues the transition after this track.'],
+ delay:['Minutes from now','15','The timer starts when you save.'],
+ clock:['Berlin time · 24 h','22:30','Use HH:MM. A time already past means tomorrow.']
+}
+function openEditor(c,t,key){
+ const timing=t.kind|| (key?'clock':'draft')
+ const amount=timing==='clock'&&t.at?timeLabel(t.at):timing==='delay'?String(Math.max(1,Math.ceil((t.at-Date.now())/60000))):timing==='count'?String(t.remaining):''
+ const e={key,token:randomUUID(),id:String(t.id||''),name:t.name,flow:t.flow,scheduled:!!t.kind,timing,mode:t.mode||'smart',steps:String(t.steps||2),amount,revision:0}
+ save(c,'quick6',e)
+ save(c,'editor',key||null)
+ return refresh('Choose how to start.')
 }
 function edit(c){
- const key=c.itemId
- if(![...drafts(c),...readPlan(c)].some(x=>x.key===key))throw Error('Slot no longer available.')
- save(c,'editor',load(c,'editor',null)===key?null:key)
- return refresh(load(c,'editor',null)?'Scheduler opened.':'Scheduler closed.')
+ const t=[...drafts(c),...readPlan(c)].find(x=>x.key===c.itemId)
+ if(!t)throw Error('Slot no longer available.')
+ return openEditor(c,t,t.key)
+}
+function quickButton(e,key,value,label){
+ const active=e[key]===value&&(key!=='steps'||e.mode==='smart')
+ return {id:'slot',label:(active?'✓ ':'')+label,payload:{token:e.token,option:key,value}}
+}
+function quickView(c,e){
+ const opt=(key,val,label)=>quickButton(e,key,val,label)
+ const cancel=opt('exit','cancel','✕ Cancel')
+ const header={title:clip(e.name),label:e.scheduled?'EDIT SCHEDULE':'SCHEDULE PLAYLIST',actions:[opt('change','yes','Change playlist'),cancel]}
+ if(e.changing)return library(c).catch(()=>[]).then(list=>({header:{...header,actions:[opt('change','no','Back'),cancel]},sections:[list.length?playlistPicker(list,'replace-'+e.token,'Choose another playlist','Use playlist'):textSection('Playlists unavailable','Go back to keep the current playlist.')]}))
+ const row=(id,title,key,choices,detail)=>({id,title,...(detail?{detail}:{}),actions:choices.map(([v,label])=>opt(key,v,label))})
+ const info={smart:'Match the vibe and use a bridge when it helps.',soft:'Alternate tracks from both playlists.',direct:'Start the playlist without a bridge.'}
+ const items=[
+  row('order','Start','timing',groups.timing.slice(0,3)),
+  row('time','Schedule','timing',groups.timing.slice(3)),
+  row('transition','Transition','mode',groups.mode,info[e.mode]),
+  row('length','Bridge length','steps',groups.steps,e.mode==='smart'?'Maximum number of bridge tracks.':'Selecting a length enables Smart.')
+ ]
+ const sections=[{type:'links',id:'choices-'+e.token,items}]
+ const spec=inputSpec[e.timing]
+ const label={draft:'Save for later',now:'Play next',end:'Schedule at queue end'}[e.timing]||(e.scheduled?'Save changes':'Schedule playlist')
+ const status=e.timing==='draft'?'Inactive until you schedule it.':e.timing==='now'?'Starts after the current track.':c.userSettings?.manual||!c.settings?.timerKey?'Manual confirmation required when due.':'Automatic for the linked listener only.'
+ const summary=({smart:'Smart · up to '+e.steps,soft:'Soft mix',direct:'Direct'})[e.mode]
+ if(spec){
+  sections.push({type:'form',id:'apply-'+e.token+'-'+e.timing+'-'+e.revision,title:spec[0],detail:status,actionId:'slot',submitLabel:label,
+   fields:[{key:'amount',label:e.timing==='clock'?'HH:MM':e.timing==='delay'?'Minutes':'Tracks',type:'text',required:true,default:e.amount,placeholder:spec[1],help:spec[2]}]})
+ }else{
+  sections.push({type:'links',id:'finish-'+e.token,items:[{id:'apply',title:summary,detail:status,actions:[opt('apply',e.timing,label)]}]})
+ }
+ if(e.preview)sections.push({type:'links',title:'Preview',detail:'First five tracks · no change to playback',items:trackRows(e.preview.songs.slice(0,5),[],'quick')})
+ header.actions.unshift(opt('peek','preview','Preview'))
+ return {header,sections}
+}
+function closeEditor(c){
+ save(c,'editor',null)
+ save(c,'quick6',null)
+}
+async function quickAction(c){
+ const e=load(c,'quick6',null),p=c.payload||{},section=c.sectionId||''
+ const stale=()=>{throw Error('This editor is out of date. Open Schedule again.')}
+ if(!e)stale()
+ if(p.option&&p.token!==e.token)stale()
+ if(p.option==='exit'){closeEditor(c);return refresh('Changes discarded.')}
+ if(e.key){
+  const t=(e.scheduled?readPlan(c):drafts(c)).find(t=>t.key===e.key)
+  if(!t){closeEditor(c);stale()}
+ }
+ if(section==='replace-'+e.token&&e.changing){
+  const t=(await library(c)).find(x=>'id:'+x.id===c.values?.playlist)
+  if(!t)throw Error('Choose a playlist first.')
+  Object.assign(e,{name:t.name,id:String(t.id),flow:t.flow,changing:false,preview:null})
+ }else if(p.option==='change')e.changing=p.value==='yes'
+ else if(p.option==='peek'){
+  const ctx={...c,itemId:e.key||e.token,playlist:{id:e.id,name:e.name,tracks:[]}}
+  const [state,q]=await current(ctx)
+  const s=await makeSlot(ctx,{...e,timing:'now'},state,q)
+  const m=await calculate(ctx,s,state)
+  e.preview={...m,key:s.key,at:Date.now()}
+ }else if(Object.hasOwn(groups,p.option)){
+  if(!groups[p.option].some(([v])=>v===p.value))stale()
+  if(p.option==='timing'&&e.timing!==p.value){
+   e.amount=({delay:'15',count:'3'})[p.value]||''
+   e.revision++
+  }
+  if(p.option==='steps')e.mode='smart'
+  e[p.option]=p.value
+  e.preview=null
+ }else{
+  if(e.changing)stale()
+  if(Object.hasOwn(inputSpec,e.timing)){
+   if(section!=='apply-'+e.token+'-'+e.timing+'-'+e.revision)stale()
+   e.amount=String(c.values?.amount??'').trim()
+   trigger(e)
+  }else if(p.option!=='apply'||p.value!==e.timing||p.token!==e.token)stale()
+  const values={playlist:'id:'+e.id,timing:e.timing,amount:e.amount,mode:e.mode,steps:e.steps}
+  const out=await commitSlot({...c,sectionId:e.key?'edit-'+e.key:'add',values},e)
+  closeEditor(c)
+  return out
+ }
+ save(c,'quick6',e)
+ const note=Object.hasOwn(groups,p.option)?groups[p.option].find(([v])=>v===p.value)?.[1]:null
+ return refresh(note||(p.option==='peek'?'Preview ready.':p.option==='change'?'Playlist selection':e.name))
 }
 async function slot(c){
+ if(c.payload?.option||/^(apply|replace)-/.test(c.sectionId||''))return quickAction(c)
+ if(c.sectionId?.startsWith('pick-')){
+  const pl=(await library(c)).find(t=>'id:'+t.id===c.values?.playlist)
+  if(!pl)throw Error('Choose a playlist first.')
+  return openEditor(c,pl,null)
+ }
+ return commitSlot(c)
+}
+async function commitSlot(c,quick=null){
  const v=c.values||{},key=c.sectionId?.startsWith('edit-')?c.sectionId.slice(5):null
  const old=key&&readPlan(c).find(x=>x.key===key),saved=key&&drafts(c).find(x=>x.key===key)
  if(key&&(!old&&!saved||key!==load(c,'editor',null)))throw Error('This editor is out of date. Reopen the slot.')
  if(!v.playlist||v.playlist==='none')throw Error('Choose a playlist first.')
- const found=v.playlist==='current'?(old||saved):(await library(c)).find(t=>'id:'+t.id===v.playlist)
+ const found=quick&&String((old||saved)?.id)===quick.id?(old||saved):v.playlist==='current'?(old||saved):(await library(c)).find(t=>'id:'+t.id===v.playlist)
  if(!found?.id)throw Error('Select an available playlist.')
  const playlist={id:found.id,name:found.name,flow:found.flow,tracks:[]}
- const ctx={...c,itemId:key||undefined,playlist}
+ const ctx={...c,itemId:key||undefined,quickPreview:quick?.preview,previewKey:quick?.token,playlist}
  if(c.sectionId==='guests')return invite(ctx)
  const timing=v.timing||(v.use==='fade'?'now':'draft')
  let out
@@ -901,8 +993,8 @@ function showPreview(c,m,key){
  return refresh('Preview only · nothing was added to the player.')
 }
 async function calculate(c,slot,state,allowPreview=true){
- const saved=load(c,'preview6',null)
- if(allowPreview&&saved&&saved.key===slot.key&&state?.track?.entryId&&saved.anchor===state.track.entryId&&
+ const saved=c.quickPreview||load(c,'preview6',null)
+ if(allowPreview&&saved&&(saved.key===slot.key||saved.key===c.previewKey)&&state?.track?.entryId&&saved.anchor===state.track.entryId&&
     saved.settings===settingsKey(c,slot)&&saved.songs.every(t=>allowed(c,t))&&Date.now()-saved.at<3600000)return saved
  const m=await mix(c,slot,state)
  return {...m,settings:settingsKey(c,slot)}
@@ -1157,6 +1249,11 @@ function previewSection(c,state,slots,rows){
 }
 async function home(c){
  latestPreferences(c)
+ const e=load(c,'quick6',null)
+ if(e){
+  if(!e.key||(e.scheduled?readPlan(c):drafts(c)).some(t=>t.key===e.key))return quickView(c,e)
+  closeEditor(c)
+ }
  const [s,catalog,player,q,check]=await Promise.all([
   engine(c,'/status').catch(()=>null),library(c).then(list=>({list})).catch(e=>({list:[],error:e.message})),
   call(c,'/player/state').catch(()=>null),call(c,'/play-queue').catch(()=>null),automation(c)])
@@ -1169,20 +1266,20 @@ async function home(c){
  if(slots.length)actions.push(button('arm','Enable timers'))
  if(slots.length)actions.push(button('cancel','Clear schedule'))
  const sections=[]
- const editing=[...slots,...rows].find(t=>t.key===load(c,'editor',null))
+ const editing=null
  const upcoming=playerRows(c,state,q?.queue)
  if(upcoming.items.length)sections.push({type:'links',title:'Up next',...upcoming})
  else sections.push(textSection('Up next',q?'No upcoming tracks reported by the player.':'Waiting for the player to sync.'))
  if(slots.length)sections.push({type:'links',title:'Scheduled',detail:timing,items:slots.map(t=>scheduleRow(t,state,editing===t))})
- if(editing?.kind)sections.push(slotForm(c,catalog.list,rows,editing))
+
  const preview=previewSection(c,state,slots,rows)
  if(preview)sections.push(preview)
  if(rows.length)sections.push({type:'links',title:'Saved for later',detail:'Choose Schedule to set a start here. Drafts never start automatically.',items:rows.map(t=>({
   id:t.key,title:clip(t.name),meta:editing===t?'Editing':'Draft',detail:(t.mode||'smart')==='smart'?'Smart fade · up to '+(t.steps||2)+' bridges':t.mode,actions:[button('edit',editing===t?'Close editor':'Schedule'),button('preview','Preview'),button('clear','Remove')]}))})
- if(editing&&!editing.kind)sections.push(slotForm(c,catalog.list,rows,editing))
- if(catalog.list.length)sections.push(slotForm(c,catalog.list,rows))
+
+ if(catalog.list.length)sections.push(playlistPicker(catalog.list,'pick-'+load(c,'addRevision','new'),'Add a playlist','Choose start'))
  else sections.push(textSection('Add a playlist',catalog.error?clip(catalog.error)+' · Refresh to retry.':'Open a playlist and choose Add to Party Queue.'))
- if(canHost(c,s)&&s?.guests&&catalog.list.length&&!s?.link)sections.push({type:'form',id:'guests',title:'Guest requests',detail:'Share up to 500 playable tracks from one playlist. You approve each request.',actionId:'slot',submitLabel:'Open guest requests',fields:[slotForm(c,catalog.list,rows).fields[0]]})
+ if(canHost(c,s)&&s?.guests&&catalog.list.length&&!s?.link)sections.push({type:'form',id:'guests',title:'Guest requests',detail:'Share up to 500 playable tracks from one playlist. You approve each request.',actionId:'slot',submitLabel:'Open guest requests',fields:[playlistPicker(catalog.list,'guests','Guest requests','Open').fields[0]]})
  if(s?.link&&canHost(c,s)){
   sections.push({type:'links',title:'Guest access',detail:'Anyone with the link can request music for 12 hours. Refresh to see votes.',items:[{id:'guest',title:'Open this address to show the QR code',detail:clip(s.link+(s.multiHost?'#qr':''),300),actions:[button('close','Close requests')]}]})
   if(s.requests.length){
