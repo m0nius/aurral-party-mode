@@ -107,7 +107,7 @@ function playlistPicker(list,id,title,submitLabel){
  return {type:'form',id,title,actionId:'slot',submitLabel,fields:[choose('playlist','Playlist',choices,'none')]}
 }
 function quickPicker(c,list,e=null){
- const size=12, pages=Math.ceil(list.length/size)
+ const size=36, pages=Math.ceil(list.length/size)
  const page=Math.min(pages-1,Math.max(0,load(c,e?'replacePage':'pickPage',0)))
  const token=e?.token||'new', items=[]
  const batch=list.slice(page*size,(page+1)*size)
@@ -120,9 +120,9 @@ function quickPicker(c,list,e=null){
    i++
    if(label.length>40)break
   }
-  const short=t=>t.name.trim().slice(0,1).toUpperCase()
-  const a=short(batch[first]),b=short(batch[i-1])
-  const title=actions[0].label==='Select'?clip((batch[first].flow?'Flow · ':'')+batch[first].name):a===b?a:a+' – '+b
+  // Aurral requires a nonempty row title. Only long names need a visible caption.
+  const full=(batch[first].flow?'Flow · ':'')+batch[first].name
+  const title=full.length>40?clip(full):'\u200b'
   items.push({id:'list-'+first,title,actions})
  }
  if(pages>1){
@@ -252,6 +252,7 @@ async function quickAction(c){
  return refresh(note||(p.option==='peek'?'Preview ready.':p.option==='change'?'Playlist selection':e.name))
 }
 async function slot(c){
+ if(c.sectionId==="find74")return findNew(c)
  if(c.payload?.checkLocal)return checkLocal(c)
  if(c.payload?.power)return powerAction(c)
  if(c.payload?.insertReturn)return finishInsert(c)
@@ -518,7 +519,8 @@ async function syncBrainz(c){
 }
 async function discovery(c,h,to){
  let d=lbSaved(c)
- if(!d)return []
+ const extra=()=> (finderData(c)?.rows||[]).filter(r=>r.local&&allowed(c,r.local)).map(r=>({...r.local,via:'MusicBrainz'}))
+ if(!d)return extra()
  if(!c.until&&Date.now()-d.checked>3600000){
   try{
    const rows=await lbResolve(c,d.rows)
@@ -526,7 +528,7 @@ async function discovery(c,h,to){
    save(c,'lbDiscovery',d)
   }catch{return []}
  }
- return rankedDiscovery(c,d.rows.filter(r=>r.local&&allowed(c,r.local)),h,to).map(r=>({...r.local,via:'ListenBrainz'}))
+ return distinct([...extra(),...rankedDiscovery(c,d.rows.filter(r=>r.local&&allowed(c,r.local)),h,to).map(r=>({...r.local,via:'ListenBrainz'}))])
 }
 function lbSections(c){
  if(!lbOn(c))return []
@@ -609,11 +611,73 @@ async function enrich(c,items){
   if(!t.f.mood&&!t.f.moods?.length)t.f.moods=p.moods
  }
 }
+function finderData(c){
+ return lbOn(c)?load(c,'finder74',null):null
+}
+function finderRows(c){
+ const data=finderData(c)
+ return (data?.rows||[]).filter(t=>!t.local&&allowed(c,t))
+}
+function newMusic(c,slots){
+ if(!lbOn(c))return [textSection('New bridge tracks','Enable ListenBrainz tags under Settings → My plugins → Party Mode. No profile required.')]
+ const data=finderData(c)
+ const store=load(c,'lbTags',{}),map=load(c,'lbMap',{})
+ function hint(list){
+  for(const t of list){
+   const labels=store[t.mbid||map[t.id+'|'+identity(t)]]?.labels||[]
+   const g=genres({f:{...t.f,lbTags:labels}})[0]
+   if(g)return g
+  }
+  return ''
+ }
+ const target=slots.find(s=>s.mode==='smart')||load(c,'lastTarget',null)
+ const field=(key,label,value,placeholder)=>({type:'text',key,label,required:true,placeholder,...(value?{default:value}:{})})
+ const form={type:'form',id:'find74',actionId:'slot',title:'New bridge tracks',detail:'Find recordings by two genre or mood tags. Only these tags go to MusicBrainz. Check the suggested tags before searching.',submitLabel:'Find new tracks',fields:[field('from','From',hint(recent(c))||data?.from,'techno'),field('to','To',hint(target?.songs||[])||data?.to,'hip hop')]}
+ if(!data)return [form]
+ const rows=finderRows(c)
+ const title=clip(data.from+' → '+data.to,100)
+ const actions=[{id:'slot',label:'Check library',payload:{checkLocal:true}}]
+ const items=[{id:'verify74',title,detail:data.rows.filter(t=>t.local).length+' verified in Library · '+rows.length+' unconfirmed',actions}]
+ for(const [i,t] of rows.slice(0,15).entries())items.push({id:'mb'+i,title:clip(t.artist+' — '+t.title),detail:'Search Aurral for “bridge '+(i+1)+'” or the song title',label:'New candidate'})
+ return [form,{type:'links',title:'Discovery results',detail:rows.length?'Search “party bridge” in Aurral for the first five tracks. Use Add to Library there, then Check library here.':'No new matches. Try broader tags or a crossover genre such as hip house.',items}]
+}
+function searchBridges(input){
+ const c=configured(input),q=words(c.query)
+ if(!lbOn(c)||q.length<3)return []
+ const rows=[...new Map([...finderRows(c),...(lbSaved(c)?.rows||[]).filter(t=>!t.local&&allowed(c,t))].map(t=>[t.mbid,t])).values()]
+ const match=/^bridge (\d{1,2})$/.exec(q)
+ const picks=match?[rows[Number(match[1])-1]].filter(Boolean):q==='party bridge'?rows:rows.filter(t=>words(t.artist+' '+t.title).includes(q))
+ return picks.slice(0,5).map(({title,artist,mbid})=>({type:'track',id:mbid,title,artist,mbid}))
+}
+async function findNew(c){
+ if(!lbOn(c)||!c.userApi)throw Error('Enable ListenBrainz tags first.')
+ const [from,to]=['from','to'].map(k=>genreKey(c.values?.[k]))
+ if(![from,to].every(v=>/^[\p{L}\p{N} &]{2,40}$/u.test(v)))throw Error('Enter two short genre or mood tags.')
+ const group=x=>familyMap.get(x)||x
+ const hybrids=[...hybridGenres].filter(([,g])=>group(from)!==group(to)&&g.includes(group(from))&&g.includes(group(to))).map(([k])=>k)
+ const term=x=>'tag:"'+x+'"'
+ const query=['('+term(from)+' AND '+term(to)+')',...hybrids.map(term)].join(' OR ')
+ const last=load(c,'musicQuery74',0)
+ if(Date.now()-last<1200)throw Error('Wait a moment before searching again.')
+ save(c,'musicQuery74',Date.now())
+ const response=await fetch('https://musicbrainz.org/ws/2/recording/?fmt=json&limit=40&query='+encodeURIComponent(query),{headers:{Accept:'application/json','User-Agent':'AurralPartyMode/0.7.4 (https://github.com/lklynet/aurral)'},redirect:'error',signal:AbortSignal.timeout(6000)})
+ if(!response.ok)throw Error('MusicBrainz unavailable. Try again later.')
+ const list=new Map()
+ for(const x of (await response.json()).recordings||[]){
+  const mbid=lbUUID(x.id),artist=(x['artist-credit']||[]).map(a=>(a.name||a.artist?.name||'')+(a.joinphrase||'')).join('').trim()
+  if(!mbid||!artist||!x.title||!allowed(c,{artist})||/karaoke|tribute to|nightcore|sped up/i.test(x.title))continue
+  const t={mbid,title:clip(x.title,150),artist:clip(artist,140)}
+  if(!list.has(identity(t)))list.set(identity(t),t)
+ }
+ const rows=list.size?await lbResolve(c,[...list.values()]):[]
+ save(c,'finder74',{from,to,rows,checked:Date.now(),at:Date.now()})
+ return refresh(rows.filter(t=>!t.local).length+' possible new tracks. See Discovery results.')
+}
 // Suggestions are metadata. Only exact local recording matches enter playback.
 function bridgeIdeas(c,slots){
  const d=lbSaved(c)
  const plans=slots.filter(s=>s.mode==='smart'&&s.songs?.length)
- if(!plans.length||!lbOn(c))return []
+ if(!plans.length||!lbOn(c)||!lbInput(c))return []
  if(!d)return [textSection('Bridge suggestions',lbInput(c)?'Choose Sync under ListenBrainz to compare discoveries with your scheduled playlists.':'Add a public ListenBrainz playlist or username in Session → Preferences, then choose Sync.')]
  const store=load(c,'lbTags',{}),map=load(c,'lbMap',{})
  const tags=t=>store[t.mbid||map[t.id+'|'+identity(t)]]?.labels||[]
@@ -653,15 +717,19 @@ function bridgeIdeas(c,slots){
  return [{type:'links',title:'Bridge suggestions',detail:'Based on your last three tracks and scheduled playlists. Open a recording for details. Only verified library tracks can play.',items:[{id:'check-library',title:'Library availability',detail:'Check after importing. Automatic checks start 15 minutes or 4 tracks before an automated switch.',actions:[{id:'slot',label:'Check library',payload:{checkLocal:true}}]},...rows]}]
 }
 async function checkLocal(c){
- const d=lbSaved(c)
- if(!d)return refresh('Sync ListenBrainz first.')
- const rows=await lbResolve(c,d.rows)
- save(c,'lbDiscovery',{...d,rows,checked:Date.now(),page:0})
- return refresh(rows.filter(t=>t.local).length+' recordings available in your library.')
+ let count=0
+ for(const [k,d] of [['finder74',finderData(c)],['lbDiscovery',lbSaved(c)]]){
+  if(!d?.rows.length)continue
+  const rows=await lbResolve(c,d.rows)
+  const changed=rows.some((r,i)=>r.local?.id!==d.rows[i].local?.id)
+  save(c,k,{...d,rows,checked:Date.now(),page:0,at:changed?Date.now():d.at})
+  count+=rows.filter(t=>t.local).length
+ }
+ return refresh(count+' recording matches in your library.')
 }
 async function prepareLocal(c,list,state,due){
  const ctx={...c,userSettings:{...c.userSettings,...load(c,'lbPolicy',{})}}
- const d=lbSaved(ctx)
+ const d=[finderData(ctx),lbSaved(ctx)].filter(x=>x?.rows.length).sort((a,b)=>a.checked-b.checked)[0]
  if(!d||!d.rows.length)return
  const near=list.some(s=>s.mode==='smart'&&s.device===state.device.id&&eligibleAuto(s)&&!s.manual&&(s.dueAt||s.at&&s.at-Date.now()<=900000||s.remaining<=4))
  if(!near||Date.now()-d.checked<(due?5000:60000))return
@@ -1175,7 +1243,7 @@ async function composeRequests(c,wishes,radio,state,q){
  return {r,send,append,m}
 }
 function workerSupportsInsert(c){
- try{return ['0.7.2','0.7.3'].includes(fs.readFileSync(path.join(c.dataFolder,'worker7.live'),'utf8').trim())}catch{return false}
+ try{return ['0.7.2','0.7.3','0.7.4'].includes(fs.readFileSync(path.join(c.dataFolder,'worker7.live'),'utf8').trim())}catch{return false}
 }
 async function insertRequests(c,wishes,radio){
  const [state,q]=await current(c)
@@ -1374,7 +1442,7 @@ async function calculate(c,slot,state,allowPreview=true){
  const m=await mix(c,slot,state)
  return {...m,settings:settingsKey(c,slot)}
 }
-const settingsKey=(c,t)=>JSON.stringify(['v70',lbOn(c),lbSaved(c)?.at,c.userSettings?.matchStart!==false,t.mode,t.steps,t.limit,t.songs.slice(0,196).map(x=>x.id),c.settings?.block,c.userSettings?.strength||'smooth',c.userSettings?.samples!==false,c.settings?.mood,c.settings?.language,c.settings?.sidecar])
+const settingsKey=(c,t)=>JSON.stringify(['v70',lbOn(c),lbSaved(c)?.at,finderData(c)?.at,c.userSettings?.matchStart!==false,t.mode,t.steps,t.limit,t.songs.slice(0,196).map(x=>x.id),c.settings?.block,c.userSettings?.strength||'smooth',c.userSettings?.samples!==false,c.settings?.mood,c.settings?.language,c.settings?.sidecar])
 async function automation(c){
  if(c.userSettings?.manual)return {reason:'Manual confirmation enabled in My plugins'}
  const entered=personal(c)
@@ -1657,6 +1725,7 @@ async function home(c){
  }
  if(slots.length)sections.push({type:'links',title:'Scheduled',detail:timing,items:slots.map(t=>scheduleRow(t,state,false))})
 
+ sections.push(...newMusic(c,slots))
  sections.push(...bridgeIdeas(c,slots))
  const preview=previewSection(c,state,slots,rows)
  if(preview)sections.push(preview)
@@ -1736,6 +1805,7 @@ const wrap=f=>async c=>{
  catch(e){return refresh(clip(e.message||'Action failed',280))}
 }
 export default {
+ search:searchBridges,
  async test(c){
   if(powerState(c)?.on===false)return {message:"Standby available. Start the engine in Party Mode to check connectivity."}
   if(!c.settings?.sidecar)return {message:'Party Engine off · native mode. Use Preview to check bridge selection.'}

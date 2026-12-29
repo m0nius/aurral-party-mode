@@ -2,7 +2,7 @@
   "id": "party-mode",
   "name": "Party Mode",
   "api": 2,
-  "version": "0.7.3-beta.1",
+  "version": "0.7.5-beta.1",
   "description": "Schedule playlists, match transitions and host guest requests.",
   "requires": [
     "homePages",
@@ -12,7 +12,8 @@
     "userAccess",
     "playbackEvents",
     "playerControl",
-    "personalSettings"
+    "personalSettings",
+    "search"
   ],
   "userAccess": true,
   "uses": [
@@ -20,7 +21,9 @@
     "Optional companion on the local Docker network",
     "Optional short local audio samples through the Aurral player API",
     "Opt-in ListenBrainz metadata and public discovery playlists",
-    "Optional personal timers via encrypted, short-lived Party Engine access"
+    "Optional personal timers via encrypted, short-lived Party Engine access",
+    "MusicBrainz metadata on demand using two tags",
+    "Aurral search queries matched locally against saved bridge suggestions"
   ],
   "pages": {
     "home": {
@@ -212,7 +215,7 @@
     },
     {
       "key": "timerKey",
-      "label": "Optional fallback · single host API key",
+      "label": "Optional fallback \u00b7 single host API key",
       "type": "password",
       "help": "For plugin-only automation. Leave blank when using personal timers. Never use a system key."
     },
@@ -233,7 +236,7 @@
     {
       "key": "personalTimer",
       "type": "password",
-      "label": "Personal timer API key · Party Engine",
+      "label": "Personal timer API key \u00b7 Party Engine",
       "help": "Optional. Scheduling, using Smart Insert or enabling timers gives your paired engine encrypted access to your account for up to 26 hours. Clear this key and reopen Party Mode to disconnect. Use only a trusted NAS."
     },
     {
@@ -264,5 +267,11 @@
       "default": false,
       "help": "Compare tags on both sides of a transition using recording IDs. No username or listening history required."
     }
-  ]
+  ],
+  "search": {
+    "label": "Party Mode",
+    "kinds": [
+      "track"
+    ]
+  }
 }
