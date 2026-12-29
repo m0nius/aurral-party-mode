@@ -34,7 +34,7 @@ async function engine(c,r,data={}){
  return call(c,r,{...data,user:c.user.id},true)
 }
 const key=t=>[t.artist,t.title].join('|').toLowerCase().trim()
-const norm=t=>({id:Number(t.libraryTrackId),title:t.trackName||t.title,artist:t.artistName||t.artist,duration:t.durationMs||t.duration,album:Number(t.libraryAlbumId)||undefined})
+const norm=t=>({mbid:lbUUID(t.trackMbid||t.recordingMbid),id:Number(t.libraryTrackId),title:t.trackName||t.title,artist:t.artistName||t.artist,duration:t.durationMs||t.duration,album:Number(t.libraryAlbumId)||undefined})
 async function playlist(c){
  const files=new Map()
  for(const t of c.playlist.tracks||[])files.set(key(t),files.has(key(t))?null:t.path)
@@ -54,15 +54,6 @@ async function playlist(c){
  }
  if(!songs.length)throw Error('No playable local tracks. Check the playlist’s library matches.')
  return songs
-}
-async function prepare(c,k){
- save(c,'preview3','')
- save(c,'draft',{})
- const songs=await playlist(c)
- const sample=songs.length<=32?songs:Array.from({length:32},(_,i)=>songs[Math.floor(i*songs.length/32)])
- await engine(c,'/features',{tracks:sample.map(({artist,title})=>({artist,title})),paths:sample.map(t=>t.path),prepare:c.settings?.scan!==false})
- save(c,k,{id:String(c.playlist.id),name:c.playlist.name,songs,revision:Date.now()})
- return {refresh:'page',message:clip(c.playlist.name)+' · '+songs.length+' tracks selected.'+(c.settings?.sidecar?' Analysis requested.':'')}
 }
 function distinct(list){return [...new Map(list.map(t=>[t.id,t])).values()]}
 function allowed(c,t){
@@ -110,32 +101,312 @@ function draftById(c){
  if(!item)throw Error('Draft no longer available. Refresh Party Mode.')
  return {...item,tracks:[]}
 }
-function slotForm(c,list,rows){
- const choices=[['none','Choose a playlist…'],...list.slice(0,99).map(t=>['id:'+t.id,(t.flow?'Flow · ':'')+t.name])]
- const actions=[['draft','Save for later'],['fade','Smart fade next · up to 2 bridges'],['source','Set as source']]
- if(c.user.role==='admin'&&c.settings?.sidecar)actions.push(['invite','Open guest requests'])
- return {type:'form',id:'add-'+(rows[0]?.key||'new'),title:'Add a playlist',
-  detail:list.length>99?'The first 99 playlists are shown. Use the playlist menu for any other playlist.':'Save a draft now and choose its start time later.',
-  actionId:'slot',submitLabel:'Apply',fields:[
-   choose('playlist','Playlist',choices,'none'),choose('use','Action',actions,'draft')
+function slotForm(c,list,rows,editing=null){
+ const fixed=editing?.id!=null?String(editing.id):null
+ const choices=editing?[['current',editing.name]]:[['none','Choose a playlist…']]
+ for(const t of list){
+  if(choices.length===100)break
+  if(String(t.id)!==fixed)choices.push(['id:'+t.id,(t.flow?'Flow · ':'')+t.name])
+ }
+ const starts=[['draft','Save for later'],['now','Play next'],['count','After tracks'],['delay','In minutes'],['clock','At a specific time'],['end','At queue end']]
+ const timing=editing?.kind|| (editing?'clock':'draft')
+ const amount=timing==='clock'&&editing.at?timeLabel(editing.at):timing==='delay'?String(Math.max(1,Math.ceil((editing.at-Date.now())/60000))):timing==='count'?String(editing.remaining):''
+ const detail=editing?.kind?'Changing a countdown restarts it from the value below. Save for later pauses this slot.':editing?'Select a start and save. This draft stays inactive until you apply the schedule.':'Choose a start now or keep a draft for later.'
+ return {type:'form',id:editing?'edit-'+editing.key:'add-'+load(c,'addRevision',rows[0]?.key||'new'),title:editing?clip((editing.kind?'Edit · ':'Schedule · ')+editing.name,120):'Add a playlist',
+  detail,actionId:'slot',submitLabel:editing?'Save changes':'Add playlist',fields:[
+   choose('playlist','Playlist',choices,editing?'current':'none'),
+   choose('timing','Start',starts,timing),
+   {key:'amount',label:'Tracks, minutes or time',type:'text',placeholder:'3, 15 or 22:30',help:'Counts include the current track. Use Berlin time. Leave blank for Play next, queue end or drafts.',default:amount},
+   choose('mode','Transition',[['smart','Smart fade'],['soft','Soft mix'],['direct','Direct']],editing?.mode||'smart'),
+   choose('steps','Smart bridge length',[['1','Up to 1'],['2','Up to 2'],['3','Up to 3']],String(editing?.steps||2))
   ]}
 }
+function edit(c){
+ const key=c.itemId
+ if(![...drafts(c),...readPlan(c)].some(x=>x.key===key))throw Error('Slot no longer available.')
+ save(c,'editor',load(c,'editor',null)===key?null:key)
+ return refresh(load(c,'editor',null)?'Scheduler opened.':'Scheduler closed.')
+}
 async function slot(c){
- const v=c.values||{}
+ const v=c.values||{},key=c.sectionId?.startsWith('edit-')?c.sectionId.slice(5):null
+ const old=key&&readPlan(c).find(x=>x.key===key),saved=key&&drafts(c).find(x=>x.key===key)
+ if(key&&(!old&&!saved||key!==load(c,'editor',null)))throw Error('This editor is out of date. Reopen the slot.')
  if(!v.playlist||v.playlist==='none')throw Error('Choose a playlist first.')
- const found=(await library(c)).find(t=>'id:'+t.id===v.playlist)
- if(!found)throw Error('Playlist unavailable. Refresh the list.')
- const ctx={...c,playlist:{...found,tracks:[]}}
- if(v.use==='fade')return fade(ctx)
- if(v.use==='source')return prepare(ctx,'a')
- if(v.use==='invite'&&c.user.role==='admin'&&c.settings?.sidecar)return invite(ctx)
- return addDraft(c,found)
+ const found=v.playlist==='current'?(old||saved):(await library(c)).find(t=>'id:'+t.id===v.playlist)
+ if(!found?.id)throw Error('Select an available playlist.')
+ const playlist={id:found.id,name:found.name,flow:found.flow,tracks:[]}
+ const ctx={...c,itemId:key||undefined,playlist}
+ if(c.sectionId==='guests')return invite(ctx)
+ const timing=v.timing||(v.use==='fade'?'now':'draft')
+ let out
+ if(timing==='draft'){
+  const list=drafts(c)
+  if(!saved&&list.length>=40)throw Error('Remove or schedule a draft first.')
+  const entry={id:String(found.id),name:found.name,key:key||randomUUID(),flow:!!found.flow,mode:v.mode||'smart',steps:clamp(Number(v.steps)||2,1,3)}
+  save(c,'drafts4',saved?list.map(t=>t.key===key?entry:t):[entry,...list])
+  if(old)writePlan(c,readPlan(c).filter(t=>t.key!==key))
+  out=refresh('Saved for later · no start time set.')
+ }else{
+  out=await submit(ctx,{...v,timing})
+  if(old&&timing==='now')writePlan(c,readPlan(c).filter(t=>t.key!==key))
+ }
+ if(!key)save(c,'addRevision',randomUUID())
+ if(key){save(c,'editor',null);save(c,'preview6',null)}
+ return out
+}
+function canHost(c,s){
+ return Boolean(c.userApi&&c.user.id>0&&c.settings?.sidecar&&(c.user.role==='admin'||(c.settings.guestHosts!==false&&s?.multiHost)))
 }
 async function invite(c){
+ const status=await engine(c,'/status')
+ if(!canHost(c,status))throw Error('Host access required.')
+ if(status.link)throw Error('Close your existing room first.')
  const songs=(await playlist(c)).filter(t=>allowed(c,t)).slice(0,500).map(t=>({id:t.id,name:title(t),title:t.title,artist:t.artist}))
  if(!songs.length)throw Error('No eligible tracks.')
  const s=await engine(c,'/open',{songs})
  return refresh(s.link?'Guest link available in Party Mode.':'Guest access is disabled in Compose.')
+}
+// Public ListenBrainz metadata only. Never pass account credentials or follow remote links.
+const lbUUID=x=>/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(String(x))?String(x).toLowerCase():''
+function lbId(value){
+ for(const x of [value].flat()){
+  const id=lbUUID(String(x||'').split(/[?#]/)[0].split('/').filter(Boolean).at(-1))
+  if(id)return id
+ }
+ return ''
+}
+const lbOn=c=>c.userSettings?.listenbrainz===true
+const lbInput=c=>String(c.userSettings?.lbSource||'').trim()
+function lbSaved(c){
+ if(!lbOn(c)||!lbInput(c))return null
+ const data=load(c,'lbDiscovery',null)
+ return data?.source===lbInput(c)?data:null
+}
+let lbNext=0
+async function lbGet(route,timeout=4500){
+ const now=Date.now(),start=Math.max(now,lbNext)
+ if(start-now>timeout-250)throw Error('ListenBrainz is busy. Try again shortly.')
+ lbNext=start+550
+ if(start>now)await new Promise(r=>setTimeout(r,start-now))
+ const res=await fetch('https://api.listenbrainz.org/1/'+route,{redirect:'error',headers:{Accept:'application/json','User-Agent':'AurralPartyMode/0.6.0-beta.4'},signal:AbortSignal.timeout(timeout-(start-now))})
+ if(res.status===429)lbNext=Date.now()+Math.max(30000,Math.min(300000,(Number(res.headers.get('Retry-After'))||0)*1000))
+ if(!res.ok||res.status===204)throw Error('ListenBrainz returned '+res.status+'. Check your public source.')
+ const chunks=[]
+ let size=0
+ for await(const part of res.body){
+  size+=part.length
+  if(size>6000000)throw Error('Choose a smaller public playlist.')
+  chunks.push(part)
+ }
+ return JSON.parse(Buffer.concat(chunks).toString())
+}
+async function lbResolve(c,rows){
+ const reply=await call(c,'/play-queue/resolve',{refs:rows.map(r=>({songId:'song:recording:'+r.mbid}))})
+ if(!Array.isArray(reply.tracks)||reply.tracks.length!==rows.length)throw Error('Library lookup unavailable.')
+ return rows.map(({artist,title,mbid},i)=>{
+  const t=reply.tracks[i]
+  const local=t&&lbUUID(t.trackMbid)===mbid?norm(t):null
+  return {artist,title,mbid,...(valid(local)?{local}:{})}
+ })
+}
+async function syncBrainz(c){
+ if(!lbOn(c)||!c.userApi)throw Error('Enable ListenBrainz in My plugins first.')
+ const source=lbInput(c)
+ if(c.payload?.browse){
+  const d=lbSaved(c)
+  if(!d)return refresh('Sync first.')
+  const count=d.rows.filter(t=>!t.local&&allowed(c,t)).length
+  d.page=Math.max(0,Math.min(Math.ceil(count/8)-1,(d.page||0)+(c.payload.browse==='next'?1:-1)))
+  save(c,'lbDiscovery',d)
+  return refresh('Discoveries · page '+(d.page+1))
+ }
+ if(!source)throw Error('Add your public username or a playlist URL in My plugins.')
+ let ids=[lbId(source)].filter(Boolean)
+ if(!ids.length){
+  if(source.length>80||/[/?#]/.test(source)||/^\.+$/.test(source))throw Error('Enter a username or public playlist URL.')
+  const list=await lbGet('user/'+encodeURIComponent(source)+'/playlists/createdfor?count=3')
+  ids=[...new Set((list.playlists||list.payload?.playlists||[]).map(x=>lbId((x.playlist||x).identifier||x.playlist_mbid)).filter(Boolean))].slice(0,3)
+ }
+ if(!ids.length)throw Error('No public mixes found. Try a public ListenBrainz playlist URL.')
+ const all=new Map()
+ for(const id of ids){
+  const res=await lbGet('playlist/'+id)
+  const p=res.playlist||res
+  for(const t of (p.track||[]).slice(0,100)){
+   const mbid=lbId(t.identifier)||lbUUID(t.recording_mbid)
+   if(!mbid||!t.title||!t.creator)continue
+   const row={mbid,title:clip(t.title,150),artist:clip(t.creator,140)}
+   if(allowed(c,row))all.set(mbid,row)
+  }
+ }
+ if(!all.size)throw Error('No identified tracks in this source. Previous results kept.')
+ const rows=await lbResolve(c,[...all.values()])
+ await cacheTags(c,rows.map(r=>r.mbid),3000)
+ save(c,'lbDiscovery',{source,rows,at:Date.now(),checked:Date.now()})
+ return refresh('ListenBrainz · '+rows.filter(t=>t.local).length+' local matches from '+rows.length+' recordings.')
+}
+async function discovery(c,h,to){
+ let d=lbSaved(c)
+ if(!d)return []
+ if(!c.until&&Date.now()-d.checked>3600000){
+  try{
+   const rows=await lbResolve(c,d.rows)
+   d={...d,rows,checked:Date.now()}
+   save(c,'lbDiscovery',d)
+  }catch{return []}
+ }
+ return rankedDiscovery(c,d.rows.filter(r=>r.local&&allowed(c,r.local)),h,to).map(r=>({...r.local,via:'ListenBrainz'}))
+}
+function lbSections(c){
+ if(!lbOn(c))return []
+ if(!lbInput(c))return [textSection('ListenBrainz tags','Matching both playlists · '+Object.values(load(c,'lbTags',{})).filter(x=>x.labels?.length).length+' tagged recordings cached. No profile needed.')]
+ const d=lbSaved(c),rows=(d?.rows||[]).filter(t=>allowed(c,t))
+ const unmatched=rankedDiscovery(c,rows.filter(t=>!t.local),recent(c))
+ const page=Math.min(d?.page||0,Math.max(0,Math.ceil(unmatched.length/8)-1))
+ const status=d?(rows.length-unmatched.length)+' local matches · '+unmatched.length+' unconfirmed':'Sync a public playlist or your personalized mixes'
+ const items=[{id:'lb-sync',title:status,detail:'Only confirmed Library tracks can play. Sync refreshes the source and checks availability.',actions:[button('syncBrainz','Sync')]}]
+ if(page)items[0].actions.push({...button('syncBrainz','Previous'),payload:{browse:'previous'}})
+ if((page+1)*8<unmatched.length)items[0].actions.push({...button('syncBrainz','Next'),payload:{browse:'next'}})
+ for(const t of unmatched.slice(page*8,page*8+8))items.push({id:t.mbid,title:t.title,detail:t.artist,label:'Discovery · no local match',destination:{type:'url',url:'https://musicbrainz.org/recording/'+t.mbid}})
+ return [{type:'links',title:'ListenBrainz',detail:lbInput(c)?'Suggestions by recent tag overlap · Page '+(page+1)+' of '+Math.max(1,Math.ceil(unmatched.length/8))+'. Open a title for recording details.':'Set a username or public playlist URL in My plugins for discoveries. Recording tags are enabled.',items}]
+}
+function lbProfile(m){
+ const rows=(m?.tag?.recording||[]).filter(x=>x?.tag&&Number(x.count)>0).sort((a,b)=>b.count-a.count).slice(0,12)
+ const labels=rows.map(x=>words(x.tag).slice(0,50))
+ const moods=Object.entries({happy:['happy','uplifting','cheerful','feel good'],calm:['calm','mellow','relaxing','chill','chillout'],dark:['dark','moody','haunting'],sad:['sad','melancholic','melancholy'],intense:['energetic','intense','aggressive'],romantic:['romantic','love song'],party:['party','danceable','club']}).filter(([,terms])=>labels.some(v=>terms.includes(v))).map(([k])=>k)
+ return {labels,moods,genres:rows.filter(x=>x.genre_mbid).map(x=>x.tag.slice(0,50)),genre:rows.find(x=>x.genre_mbid)?.tag?.slice(0,50)}
+}
+async function cacheTags(c,ids,timeout){
+ const store=load(c,'lbTags',{})
+ const fresh=[...new Set(ids.map(lbUUID).filter(id=>id&&!(store[id]?.until>Date.now())))]
+ for(let i=0;i<fresh.length;i+=20){
+  const batch=fresh.slice(i,i+20)
+  try{
+   const data=await lbGet('metadata/recording/?inc=tag&recording_mbids='+batch.join(','),timeout)
+   for(const id of batch){
+    const p=lbProfile(data[id])
+    store[id]={...p,until:Date.now()+(p.labels.length?30:2)*86400000}
+   }
+   if(c.until)break
+  }catch{break}
+ }
+ if(fresh.length)save(c,'lbTags',store)
+}
+function tagAffinity(a,b){
+ const x=a?.labels,y=b?.labels
+ return x?.length&&y?.length?x.filter(t=>y.includes(t)).length/Math.sqrt(x.length*y.length):0
+}
+function rankedDiscovery(c,rows,h,to){
+ const cache=load(c,'lbTags',{})
+ const known=load(c,'lbMap',{})
+ const source=h.map(t=>cache[t.mbid||known[t.id+'|'+identity(t)]]||{labels:t.f?.lbTags})
+ const target=cache[to?.mbid]||{labels:to?.f?.lbTags}
+ function score(t){
+  const profile=cache[t.mbid]
+  const a=source.reduce((n,x,i)=>n+tagAffinity(x,profile)*[.6,.25,.15][i],0)
+  const b=tagAffinity(target,profile)
+  return .5*a+.35*b+.15*Math.min(a,b)
+ }
+ return rows.map(t=>({t,score:score(t)})).sort((a,b)=>b.score-a.score).map(x=>x.t)
+}
+async function enrich(c,items){
+ if(!lbOn(c))return
+ const candidates=items.slice(0,32)
+ const known=load(c,'lbMap',{})
+ for(const t of candidates)t.mbid=lbUUID(t.mbid||known[t.id+'|'+identity(t)])
+ if(!c.until){
+  const missing=candidates.filter(t=>!lbUUID(t.mbid))
+  if(missing.length){
+   const r=await call(c,'/play-queue/resolve',{refs:missing.map(t=>({trackId:t.id}))}).catch(()=>null)
+   missing.forEach((t,i)=>{const a=r?.tracks?.[i];if(Number(a?.libraryTrackId)===t.id){t.mbid=lbUUID(a.trackMbid);t.album=Number(a.libraryAlbumId)||t.album}})
+  }
+  let changed=false
+  for(const t of candidates){
+   const key=t.id+'|'+identity(t)
+   if(t.mbid&&known[key]!==t.mbid){known[key]=t.mbid;changed=true}
+  }
+  if(changed)save(c,'lbMap',known)
+  await cacheTags(c,candidates.map(t=>t.mbid),1700)
+ }
+ const store=load(c,'lbTags',{})
+ for(const t of items){
+  const p=store[lbUUID(t.mbid)]
+  if(!p?.labels?.length)continue
+  t.f.lbTags=p.labels
+  t.f.lbGenres=p.genres||[]
+  if(!t.f.genre&&p.genre)t.f.genre=p.genre
+  if(!t.f.mood&&!t.f.moods?.length)t.f.moods=p.moods
+ }
+}
+const familyMap=new Map()
+for(const [group,sub] of Object.entries({
+ rock:'alternative rock|indie rock|hard rock|classic rock|punk rock|grunge|garage rock|psychedelic rock|progressive rock',
+ metal:'heavy metal|death metal|metalcore|black metal|thrash metal|nu metal|power metal',
+ pop:'dance pop|indie pop|synthpop|electropop|k pop|pop music|synth pop',
+ electronic:'house|techno|dance|edm|electronic dance music|drum and bass|trance|deep house|tech house|dubstep|ambient|electronica|electro|idm|disco',
+ 'hip hop':'hiphop|rap|trap|gangsta rap|german hip hop|deutschrap|boom bap',
+ 'r&b':'rhythm and blues|contemporary r&b|rnb|soul|neo soul|funk',
+ jazz:'bebop|swing|smooth jazz|vocal jazz|jazz fusion',
+ classical:'baroque|classical music|opera|orchestral|chamber music',
+ reggae:'dub|dancehall|ska',latin:'salsa|reggaeton|bachata',folk:'americana|folk music|acoustic folk',
+ country:'bluegrass|modern country',punk:'hardcore punk|pop punk',blues:'delta blues|electric blues'
+}))for(const name of [group,...sub.split('|')])familyMap.set(name,group)
+function genreKey(x){return words(x).replace(/[-_]+/g,' ').replace(/\s+/g,' ').replace(/^r\s*&\s*b$/,'r&b').trim()}
+function genres(t){
+ const f=t?.f||{}
+ return [...new Set([f.genre,...(f.lbGenres||[]),...(f.lbTags||[]).filter(x=>familyMap.has(genreKey(x)))].filter(Boolean).flatMap(v=>String(v).split(/[,;/|]/)).map(genreKey).filter(x=>x&&!['other','unknown','misc','various'].includes(x)))].slice(0,8)
+}
+function genreGap(a,b){
+ const x=genres(a),y=genres(b)
+ if(!x.length||!y.length)return null
+ if(x.some(g=>y.includes(g)))return 0
+ if(x.some(g=>familyMap.has(g)&&y.some(z=>familyMap.get(z)===familyMap.get(g))))return .35
+ return 1
+}
+function dominant(list){
+ const counts=new Map()
+ for(const t of list)for(const g of genres(t))counts.set(g,(counts.get(g)||0)+1)
+ return [...counts].sort((a,b)=>b[1]-a[1]).slice(0,3).map(([g])=>g)
+}
+function sides(h,src,to,destination){
+ const profile=(main,others)=>{
+  const anchors=genres(main)
+  const gl=anchors.length?anchors:dominant(others)
+  const weights=new Map()
+  for(const [i,t] of [main,...others].entries()){
+   const labels=new Set([...genres(t),...(t?.f?.lbTags||[]).map(genreKey),...tags(t)])
+   for(const v of labels)weights.set(v,(weights.get(v)||0)+(i===0?4:i<3?2:1))
+  }
+  return {f:{lbGenres:gl},weights}
+ }
+ return [profile(h[0],[...h.slice(1),...src]),profile(to,destination.filter(t=>t.id!==to.id))]
+}
+function crossFit(t,profiles){
+ const labels=new Set([...genres(t),...(t.f?.lbTags||[]).map(genreKey),...tags(t)])
+ const matches=profiles.map(side=>{
+  const exact=[...labels].filter(v=>side.weights.has(v)).sort((a,b)=>side.weights.get(b)-side.weights.get(a))
+  const gap=genreGap(t,side)
+  const genre=genres(t).find(v=>genres(side).includes(v))
+  return {label:genre||exact[0],value:Math.max(gap==null?0:1-gap,Math.min(.85,exact.reduce((s,v)=>s+side.weights.get(v),0)/7))}
+ })
+ const [a,b]=matches
+ const link=a.label&&b.label&&a.label!==b.label?a.label+' → '+b.label:''
+ return {score:.65*Math.min(a.value,b.value)+.175*(a.value+b.value),link}
+}
+async function localPicks(c,h,dst){
+ if(!h.length||!dst.length)return []
+ const ids=distinct([...h,...sample(dst,3)]).map(t=>String(t.id))
+ const reply=await call(c,'/library/radio',{trackIds:ids,exclude:ids,limit:12}).catch(()=>null)
+ return distinct((reply?.tracks||[]).map(norm)).filter(t=>valid(t)&&allowed(c,t))
+}
+async function prepareTags(c,s,state){
+ if(s.mode!=='smart')return
+ const h=historyFor(c,state)
+ const pool=await localPicks(c,h,s.songs)
+ s.pool=pool
+ if(!lbOn(c))return
+ const rows=distinct([...h,...sample(s.source,4),...sample(s.songs,5),...pool]).map(t=>({...t,f:{}}))
+ await enrich(c,rows)
 }
 import {spawn} from 'node:child_process'
 import {Readable} from 'node:stream'
@@ -256,6 +527,7 @@ async function features(c,tracks,deadline){
    if(missing.length)save(c,'measurements',cache)
   }finally{decoding=false}
  }
+ await enrich(c,items)
  const values=new Map(items.map(t=>[t.id,t.f]))
  for(const t of tracks)t.f=values.get(t.id)||{}
 }
@@ -267,9 +539,15 @@ function distance(a,b,settings={}){
  const x=a.f||{},y=b.f||{}
  let weight=0,total=0
  function add(w,d){weight+=w;total+=clamp(d)*w}
+ if(x.lbTags?.length&&y.lbTags?.length){
+  const match=x.lbTags.filter(t=>y.lbTags.includes(t)).length
+  add(14,1-match/Math.sqrt(x.lbTags.length*y.lbTags.length))
+ }
  const ma=tags(a),mb=tags(b)
  if(ma.length&&mb.length)add(Number(settings.mood??30),1-ma.filter(t=>mb.includes(t)).length/new Set([...ma,...mb]).size)
- for(const [k,w] of [['language',Number(settings.language??10)],['genre',20],['initialkey',5]]){
+ const genre=genreGap(a,b)
+ if(genre!==null)add(30,genre)
+ for(const [k,w] of [['language',Number(settings.language??10)],['initialkey',5]]){
   if(x[k]&&y[k])add(w,Number(words(x[k])!==words(y[k])))
  }
  for(const [k,w] of [['energy',20],['brightness',6],['dynamic',5],['pulse',4]]){
@@ -347,25 +625,34 @@ async function bridges(c,h,to,steps,extra=[],avoid=[]){
  const current=h[0]
  const ban=new Set([...h,to,...avoid].flatMap(t=>[t.id,identity(t)]))
  const source=sample(c.source||[],10)
- const signature=JSON.stringify([h.map(t=>t.id),to.id,steps,avoid.map(t=>t.id).slice(0,30),c.settings?.block,c.settings?.mood,c.settings?.language,c.userSettings?.strength||'smooth',c.settings?.sidecar,c.userSettings?.samples!==false,source.map(t=>t.id),extra.slice(0,8).map(t=>t.id)])
+ const discover=await discovery(c,h,to)
+ const signature=JSON.stringify(['v65',lbOn(c),discover.map(t=>t.id),h.map(t=>t.id),to.id,steps,avoid.map(t=>t.id).slice(0,30),c.settings?.block,c.settings?.mood,c.settings?.language,c.userSettings?.strength||'smooth',c.settings?.sidecar,c.userSettings?.samples!==false,source.map(t=>t.id),extra.slice(0,8).map(t=>t.id)])
  const saved=load(c,'paths6')
  const hit=saved.find(r=>r.key===signature&&Date.now()-r.at<6*3600000)
  if(hit&&hit.tracks.every(t=>safeCandidate(c,t,ban)))return hit.tracks
  const native=await call(c,'/library/bridge',{from:current.id,to:to.id,length:5,avoid:[...h.slice(1),...avoid].map(t=>t.id).filter(id=>id&&id!==current.id&&id!==to.id).slice(0,18)}).catch(()=>null)
  const candidates=distinct((native?.tracks||[]).filter(Boolean).map(norm)).filter(t=>safeCandidate(c,t,ban))
  candidates.forEach(t=>t.via='Aurral audio match')
- const pool=distinct([...candidates,...sample(extra,6),...source]).filter(t=>safeCandidate(c,t,ban))
+ const profiles=sides(h,source,to,extra)
+ const conflict=genreGap(...profiles)===1
+ const radio=c.pool?.length?c.pool:!c.until&&(lbOn(c)||conflict||c.userSettings?.matchStart===false)?await localPicks(c,h,extra.length?extra:[to]):[]
+ const pool=distinct([...candidates,...discover.slice(0,8),...radio,...sample(extra,6),...source]).filter(t=>safeCandidate(c,t,ban))
  const seen=new Set()
  const unique=pool.filter(t=>{if(seen.has(identity(t)))return false;seen.add(identity(t));return true})
  const deadline=c.measureUntil||Date.now()+3200
  const scoreContext={...c,destination:sample(extra,6)}
  await features(c,[current,to,...candidates,...h.slice(1),...unique,...source],deadline)
- let best=[],lowest=Infinity
+ const sidesNow=sides(h,source,to,extra)
+ const hard=genreGap(...sidesNow)===1
+ const fit=new Map(unique.map(t=>[t.id,crossFit(t,sidesNow)]))
+ unique.sort((a,b)=>fit.get(b.id).score-fit.get(a.id).score)
+ let best=[],lowest=Infinity,pair=[],pairCost=Infinity
  const direct=distance(current,to,c.settings)
  const max=clamp(steps,1,3)
  function visit(chain){
   if(chain.length){
-   const cost=pathCost([current,...chain,to],h,source,scoreContext)
+   const cost=pathCost([current,...chain,to],h,source,scoreContext)-.32*chain.reduce((sum,t)=>sum+fit.get(t.id).score,0)/chain.length
+   if(chain.length===2&&cost<pairCost){pair=chain;pairCost=cost}
    if(cost<lowest){lowest=cost;best=chain}
   }
   if(chain.length>=max)return
@@ -380,6 +667,7 @@ async function bridges(c,h,to,steps,extra=[],avoid=[]){
  if(best.length){
   const baseline=pathCost([current,to],h,source,scoreContext)
   // Prefer no detour to a bridge that makes the worst jump larger.
+  if(max===2&&pair.length&&pairCost<=lowest+.08&&pairCost<=baseline+.025)best=pair
   if(lowest>baseline+.025||direct<.075)best=[]
  }else if(direct===null||!isFinite(lowest)){
   const clean=candidates.filter(t=>!artistRepeat(t,current)&&!artistRepeat(t,to))
@@ -387,6 +675,12 @@ async function bridges(c,h,to,steps,extra=[],avoid=[]){
   const n=Math.min(max,picks.length)
   best=Array.from({length:n},(_,i)=>picks[Math.floor((i+.5)*picks.length/n)])
  }
+ if(hard&&!best.length){
+  const credible=unique.find(t=>fit.get(t.id).score>=.55&&distance(current,t,c.settings)!==null&&distance(to,t,c.settings)!==null)
+  if(credible)best=[credible]
+  else if(candidates.length)best=[candidates[Math.floor(candidates.length/2)]]
+ }
+ for(const t of best)t.tagLink=fit.get(t.id)?.link||''
  if(best.length||direct!==null)save(c,'paths6',[{key:signature,at:Date.now(),tracks:best},...saved.filter(r=>r.key!==signature)].slice(0,48))
  return best
 }
@@ -406,18 +700,54 @@ function historyFor(c,state){
 function markBridge(list,target){
  return list.map((t,i)=>({...t,leadTo:target,step:i+1,total:list.length}))
 }
+// Pick a real member of the destination before deciding whether a bridge is needed.
+async function opening(c,h,tracks,source){
+ if(!h.length)return null
+ const pool=distinct([tracks[0],...tracks.slice(1,3),tracks.at(-1),...sample(tracks,6),...sample(tracks,24)])
+ const focus=sample(source,6)
+ await features(c,[...h,...pool,...focus],Math.min(c.measureUntil,Date.now()+1400))
+ if(c.userSettings?.matchStart===false)return null
+ let winner=null,score=Infinity,compared=0
+ for(const t of pool){
+  const gap=distance(h[0],t,c.settings)
+  if(gap==null)continue
+  compared++
+  let sum=0,w=0
+  for(const [x,n] of [...h.map((x,i)=>[x,[45,25,15][i]]),...focus.map(x=>[x,15/focus.length])]){
+   const d=distance(x,t,c.settings)
+   if(d!==null){sum+=n*d;w+=n}
+  }
+  const next=tracks[0]===t?tracks[1]:tracks[0]
+  const onward=next?distance(t,next,c.settings):null
+  const cost=.72*sum/w+.28*gap+.09*(onward??gap)+(artistRepeat(t,h[0]) ? .055 : 0)
+  if(cost<score){score=cost;winner={t,gap}}
+ }
+ if(!winner||compared<2)return null
+ const index=tracks.indexOf(winner.t)
+ tracks.unshift(...tracks.splice(index,1))
+ return winner.gap
+}
 async function mix(c,slot,state){
- const h=historyFor(c,state)
+ const h=state?.track&&!Number(state.track.libraryTrackId)?[]:historyFor(c,state)
  const limit=slot.limit||itemLimit(c)
- const tracks=distinct(slot.songs).filter(t=>valid(t)&&allowed(c,t)&&!h.some(x=>x.id===t.id||identity(t)===identity(x))).slice(0,limit)
+ const tracks=distinct(slot.songs).map(t=>({...t})).filter(t=>valid(t)&&allowed(c,t)&&!h.some(x=>x.id===t.id||identity(t)===identity(x)))
  if(!tracks.length)throw Error('No eligible tracks left in '+clip(slot.name))
  const src=slot.source||[]
  let lead=[],method=slot.mode
  if(slot.mode==='smart'){
-  const picked=await bridges({...c,source:src},h,tracks[0],slot.steps,tracks)
+  const ctx={...c,pool:slot.pool,source:src,measureUntil:c.measureUntil||Date.now()+3400}
+  const gap=await opening(ctx,h,tracks,src)
+  const jump=Math.abs(h[0]?.f?.energy-tracks[0].f?.energy)||0
+  const conflict=h.length&&genreGap(...sides(h,src,tracks[0],tracks))===1
+  const steps=conflict||gap===null?slot.steps:gap<=.11&&jump<.25?0:gap<=.2&&jump<.52?1:slot.steps
+  tracks[0].opener=slot.name
+  tracks[0].matched=gap!==null
+  if(!c.until)ctx.measureUntil=Date.now()+2100
+  const picked=steps?await bridges(ctx,h,tracks[0],steps,tracks,tracks.slice(1)):[]
   lead=markBridge(picked,slot.name)
-  if(!lead.length)method='direct · no reliable bridge'
+  if(!lead.length)method=conflict?'Genre change · no suitable local bridge':steps?'Direct · no reliable bridge':'Matched opener · no bridge needed'
  }else if(slot.mode==='soft'){
+  tracks.splice(limit)
   const ids=new Set([...tracks,...h].map(t=>t.id))
   for(const old of src.filter(t=>!ids.has(t.id)&&allowed(c,t)).slice(0,2)){
    if(tracks.length<2)break
@@ -425,6 +755,7 @@ async function mix(c,slot,state){
   }
   if(!lead.length)method='direct · no source tracks'
  }
+ tracks.splice(Math.max(1,limit-(slot.mode==='soft'?lead.length/2:0)))
  const songs=[...lead,...tracks.filter(t=>!lead.some(x=>x.id===t.id))]
  const curve=slot.mode==='smart'&&h.length?contour([h[0],...lead,tracks[0]]):''
  return {name:slot.name,curve,from:h[0]?.id,anchor:state?.track?.entryId,method,songs,protect:lead.length+1,info:method+' · '+songs.length+' tracks'}
@@ -453,6 +784,8 @@ async function requests(c,wishes,radio){
 process.env.TZ='Europe/Berlin'
 const work=new Map()
 function latestPreferences(c){
+ const lb={listenbrainz:lbOn(c),lbSource:lbOn(c)?lbInput(c):''}
+ if(JSON.stringify(load(c,'lbPolicy',null))!==JSON.stringify(lb))save(c,'lbPolicy',lb)
  const pref={priority:c.userSettings?.priority||'clock',manual:Boolean(c.userSettings?.manual)}
  if(JSON.stringify(load(c,'policy6',null))!==JSON.stringify(pref))save(c,'policy6',pref)
 }
@@ -490,6 +823,7 @@ function clockAt(value,now){
  if(!/^([01]\d|2[0-3]):[0-5]\d$/.test(value))throw Error('Use 24-hour time, for example 22:30.')
  const d=new Date(now)
  d.setHours(...value.split(':').map(Number),0,0)
+ if(now-Number(d)>=0&&now-Number(d)<60000)return now
  if(+d<=now)d.setDate(d.getDate()+1)
  return +d
 }
@@ -544,7 +878,7 @@ async function current(c){
 }
 function logSend(c,m,state,append=false){
  const block={at:Date.now(),anchor:state?.track?.entryId,name:m.name,append,method:m.method,
-  songs:m.songs.map(({id,title,artist,duration,leadTo,step,total,request,radio,f,via})=>({id,title,artist,duration,leadTo,step,total,request,radio,f:leadTo?f:undefined,via}))}
+  songs:m.songs.map(({id,title,artist,duration,tagLink,opener,matched,leadTo,step,total,request,radio,f,via})=>({id,title,artist,duration,tagLink,opener,matched,leadTo,step,total,request,radio,f:leadTo||opener?f:undefined,via}))}
  save(c,'handoffs',[block,...load(c,'handoffs')].slice(0,15))
  if(!append){
   const guard={at:block.at,anchor:block.anchor,device:state?.device?.id,ids:m.songs.slice(0,m.protect).map(t=>t.id)}
@@ -573,32 +907,76 @@ async function calculate(c,slot,state,allowPreview=true){
  const m=await mix(c,slot,state)
  return {...m,settings:settingsKey(c,slot)}
 }
-const settingsKey=(c,t)=>JSON.stringify([t.mode,t.steps,t.limit,t.songs.slice(0,196).map(x=>x.id),c.settings?.block,c.userSettings?.strength||'smooth',c.userSettings?.samples!==false,c.settings?.mood,c.settings?.language,c.settings?.sidecar])
-async function host(c){
- if(!c.settings?.timerKey)return null
- const ctx={...c,userApi:{url:'http://127.0.0.1:3001/api',key:c.settings.timerKey}}
- const me=await call(ctx,'/auth/me')
- return me?.user?.id===c.user.id&&me.user.id>0?ctx:null
+const settingsKey=(c,t)=>JSON.stringify(['v65',lbOn(c),lbSaved(c)?.at,c.userSettings?.matchStart!==false,t.mode,t.steps,t.limit,t.songs.slice(0,196).map(x=>x.id),c.settings?.block,c.userSettings?.strength||'smooth',c.userSettings?.samples!==false,c.settings?.mood,c.settings?.language,c.settings?.sidecar])
+async function automation(c){
+ if(c.userSettings?.manual)return {reason:'Manual confirmation enabled in My plugins'}
+ const key=String(c.settings?.timerKey||'').trim()
+ if(!key)return {reason:'No host key · Settings → Plugins → Party Mode'}
+ const ctx={...c,userApi:{url:'http://127.0.0.1:3001/api',key}}
+ try{
+  const me=await call(ctx,'/auth/me')
+  if(!(me?.user?.id>0)||Number(me.user.id)!==Number(c.user.id))return {reason:'Host key does not match this listener'}
+  return {owner:ctx}
+ }catch(e){
+  if(/401|403/.test(e.message))return {reason:'Host key rejected · check your personal API key'}
+  return {reason:'Aurral temporarily unreachable',retry:true}
+ }
+}
+function eligibleAuto(s){
+ return !s.sending&&!s.warning&&Date.now()-s.created<=26*3600000
+}
+async function arm(c){
+ const check=await automation(c)
+ if(!check.owner)throw Error(check.reason)
+ const state=(await call(check.owner,'/player/state')).state
+ if(!state?.device?.id||!state.track?.entryId||state.track.isPreview)throw Error('Start a full track on the intended player first.')
+ const list=readPlan(c)
+ let n=0
+ for(const s of list){
+  if(!eligibleAuto(s)||s.device!==state.device.id)continue
+  s.manual=false;delete s.problem;n++
+ }
+ if(!n)throw Error('No eligible slots on this player. Check expired or unconfirmed commands.')
+ writePlan(c,list)
+ await tick({...c,until:Date.now()+8500},state)
+ return refresh('Checked '+n+' slots · see Scheduled and Up next.')
+}
+function schedulerMessage(c,state,slots,check){
+ if(check.reason)return 'Confirmation only · '+check.reason
+ if(!state?.track?.entryId||state.track.isPreview)return 'Start a full track on your connected player.'
+ if(state.status!=='playing')return 'Waiting for playback.'
+ if(['one','smart'].includes(state.repeatMode))return 'Turn off single-track repeat.'
+ const last=load(c,'lastEvent',{})
+ const seen=last.entry===state.track.entryId&&last.device===state.device?.id
+ if(slots.length&&slots.every(t=>t.device!==state.device?.id))return 'Different player · edit and save a slot to bind it to this player.'
+ if(!seen)return 'No event for this track yet. Check playback.changed in Plugin settings. Last event '+(last.at?timeLabel(last.at):'never')+'.'
+ if(slots.some(s=>s.manual&&!s.warning))return 'Host verified. Use Enable timers to activate pending manual slots.'
+ return 'Host verified · playback event '+timeLabel(last.at)+' · Berlin time. Transitions start after the current track.'
 }
 async function tick(c,state){
- if(!remember(c,state)||state.status!=='playing'||Date.now()>=c.until)return
+ if(c.event==='playback.changed')save(c,'lastEvent',{entry:state.track?.entryId,device:state.device?.id,at:Date.now()})
+ if(!state.track?.entryId||state.track.isPreview||!['playing','paused'].includes(state.status)||Date.now()>=c.until)return
+ remember(c,state)
+ if(state.status!=='playing')return
  const list=readPlan(c)
  if(!list.length)return
  const prior=JSON.stringify(list)
  const due=dueSlots(list,state)
  if(prior!==JSON.stringify(list))writePlan(c,list)
- if(!due.length||protectedRun(c,state)||state.isShuffleEnabled||['one','smart'].includes(state.repeatMode))return
- const s=due.find(x=>!(x.kind==='end'&&state.repeatMode&&state.repeatMode!=='off')&&!x.manual&&!x.warning&&Date.now()-x.created<=26*3600000)
+ if(!due.length||protectedRun(c,state)||['one','smart'].includes(state.repeatMode))return
+ const s=due.find(x=>!(x.kind==='end'&&(state.isShuffleEnabled||state.repeatMode&&state.repeatMode!=='off'))&&!x.manual&&!x.warning&&Date.now()-x.created<=26*3600000)
  if(!s)return
  let sent=false
  try{
-  const owner=await host(c)
-  if(!owner){s.manual=true;writePlan(c,list);return}
-  const ctx={...owner,userSettings:s.preferences||{},measureUntil:Math.min(Date.now()+1600,c.until-3500)}
-  const m=await calculate(ctx,s,state)
+  const {owner,reason,retry}=await automation(c)
+  if(!owner){s.manual=!retry;s.problem=reason;writePlan(c,list);return}
+  delete s.problem
+  const ctx={...owner,userSettings:{...s.preferences,...load(c,'lbPolicy',{})},measureUntil:Math.min(Date.now()+1600,c.until-3500)}
+  const fast={...ctx,userSettings:{...ctx.userSettings,samples:false}}
+  const m=await calculate(ctx.until-Date.now()<3900?fast:ctx,s,state)
   if(ctx.until-Date.now()<1000)throw Error('Player response too slow')
   const live=(await call(ctx,'/player/state')).state
-  if(live?.status!=='playing'||live.track?.entryId!==state.track.entryId||live.device?.id!==s.device||live.isShuffleEnabled||['one','smart'].includes(live.repeatMode))return
+  if(live?.status!=='playing'||live.track?.entryId!==state.track.entryId||live.device?.id!==s.device||(s.kind==='end'&&live.isShuffleEnabled)||['one','smart'].includes(live.repeatMode))return
   const ids=result(m.songs).playback.trackIds
   s.sending=true
   writePlan(c,list)
@@ -607,16 +985,21 @@ async function tick(c,state){
   if(!reply.ok)throw Error('Command not confirmed')
   logSend(c,m,state)
   writePlan(c,list.filter(x=>x.key!==s.key))
- }catch{
-  s.manual=true
+ }catch(e){
   s.sending=false
-  s.warning=sent?'Check player before retrying':'Could not prepare · play manually'
+  if(sent){
+   s.manual=true
+   s.warning='Check player before retrying · no command confirmation'
+  }else if(/No eligible tracks/.test(e.message)){
+   s.manual=true
+   s.warning='No eligible tracks · edit the target'
+  }else s.problem='Preparation failed · retry on next playback event'
   writePlan(c,list)
-  notice(c,s.warning)
+  notice(c,s.warning||s.problem)
  }
 }
 function prefs(c){
- return {strength:c.userSettings?.strength||'smooth',samples:c.userSettings?.samples!==false,limit:itemLimit(c)}
+ return {matchStart:c.userSettings?.matchStart!==false,strength:c.userSettings?.strength||'smooth',samples:c.userSettings?.samples!==false,limit:itemLimit(c)}
 }
 async function makeSlot(c,v,state,q){
  const source=nextTracks(q,state)
@@ -624,7 +1007,7 @@ async function makeSlot(c,v,state,q){
  if(!songs.length)throw Error('No eligible tracks.')
  return {...trigger(v),key:c.itemId||randomUUID(),created:Date.now(),name:c.playlist.name,id:String(c.playlist.id),
   steps:clamp(Number(v.steps)||2,1,3),mode:v.mode||'smart',limit:itemLimit(c),
-  source:sample(source.length?source:load(c,'a',{}).songs||[],20),songs,preferences:prefs(c),
+  source:sample(source,20),songs,preferences:prefs(c),
   priority:c.userSettings?.priority||'clock',last:state?.track?.entryId,device:state?.device?.id}
 }
 async function submit(c,v,preview=false){
@@ -647,11 +1030,11 @@ async function submit(c,v,preview=false){
   return out
  }
  if(list.length>=30&&!list.some(t=>t.key===s.key))throw Error('Remove a pending slot first (30 maximum).')
- if(!state?.device?.id||!state?.track?.libraryTrackId)throw Error('Start a Library track before scheduling.')
- s.manual=true
- if(!c.userSettings?.manual&&c.settings?.timerKey){
-  try{s.manual=!(await host(c))}catch{s.manual=true}
- }
+ if(!state?.device?.id||!state?.track?.entryId||state.track.isPreview)throw Error('Start a full track before scheduling.')
+ await prepareTags(c,s,state).catch(()=>{})
+ const check=await automation(c)
+ s.manual=!check.owner&&!check.retry
+ s.problem=check.reason
  const previous=list.findIndex(x=>x.key===s.key)
  if(previous>=0)list.splice(previous,1)
  list.push(s)
@@ -659,16 +1042,16 @@ async function submit(c,v,preview=false){
  writePlan(c,list)
  if(c.itemId)discard(c,c.itemId)
  save(c,'lastTarget',{name:s.name,id:s.id,songs:s.songs})
- if(state.status==='playing'&&due.length&&!protectedRun(c,state)&&!state.isShuffleEnabled&&!['one','smart'].includes(state.repeatMode)){
+ if(state.status==='playing'&&due.length&&!protectedRun(c,state)&&!['one','smart'].includes(state.repeatMode)){
   const winner=due.find(x=>!x.manual&&!x.warning)||s
-  if(!winner.manual&&winner.key===s.key){
+  if(check.owner&&!winner.manual&&winner.key===s.key){
    try{return await runSlot({...c,itemId:s.key})}catch{notice(c,'Slot saved · check player before retrying.')}
   }
  }
- return refresh(s.manual?'Saved · select Play next when ready.':'Scheduled · '+clip(s.name))
+ return refresh(s.manual?'Saved for confirmation only · '+check.reason:check.retry?'Saved · retrying on next playback event':'Scheduled · '+clip(s.name))
 }
 async function sendNow(c,s,state,append=false){
- if(!state?.track?.libraryTrackId||['one','smart'].includes(state.repeatMode))throw Error('Play a local track and turn off repeat one.')
+ if(!state?.track?.entryId||state.track.isPreview||['one','smart'].includes(state.repeatMode))throw Error('Play a full track and turn off repeat one.')
  const m=await calculate(c,s,state)
  const live=(await call(c,'/player/state')).state
  if(!live?.track||live.track.entryId!==state.track.entryId||state.device?.id!==live.device?.id)throw Error('Player changed. Try again on the current song.')
@@ -708,7 +1091,7 @@ async function schedule(c){
 }
 async function preview(c){
  const s=readPlan(c).find(t=>t.key===c.itemId)
- if(!s)return submit({...c,playlist:draftById(c)},{mode:'smart',steps:2,timing:'now'},true)
+ if(!s){const d=draftById(c);return submit({...c,playlist:d},{mode:d.mode||'smart',steps:d.steps||2,timing:'now'},true)}
  const state=(await call(c,'/player/state')).state
  return showPreview(c,await calculate(c,s,state),s.key)
 }
@@ -726,8 +1109,8 @@ function trackRows(tracks,history=[],prefix='q'){
    t={...t,...block.songs[j],group:block.name}
    break
   }
-  const label=t.leadTo?'Bridge '+t.step+'/'+t.total+' → '+t.leadTo:t.request?(t.group||'Request'):t.radio?'Song radio':t.group
-  const metrics=t.leadTo?describe(t):''
+  const label=t.leadTo?'Bridge '+t.step+'/'+t.total+' → '+t.leadTo:t.opener?(t.matched?'Vibe match · ':'First track · ')+t.opener:t.request?(t.group||'Request'):t.radio?'Song radio':t.group
+  const metrics=t.leadTo||t.opener?[t.tagLink,describe(t),t.via==='ListenBrainz'?'ListenBrainz pick':t.f?.lbTags?.length?'ListenBrainz tags':''].filter(Boolean).join(' · '):''
   return {id:prefix+i,title:clip(t.title||'Track '+t.id),detail:clip([t.artist,metrics].filter(Boolean).join(' · ')||'Library',295),
    ...(label?{label:clip(label,119)}:{}),meta:i===0?'Next':String(i+1).padStart(2,'0')}
  })
@@ -757,46 +1140,51 @@ function slotOrder(a,b){
  if(a.dueAt||b.dueAt)return a.dueAt?-1:1
  return (a.at||Infinity)-(b.at||Infinity)||a.created-b.created
 }
-function scheduleRow(t,state){
+function scheduleRow(t,state,active){
  const mismatch=t.device&&state?.device?.id!==t.device
- const status=Date.now()-t.created>26*3600000?'Expired · play manually':t.sending?'Check queue before retrying':t.warning||(state?.isShuffleEnabled||['one','smart'].includes(state?.repeatMode)?'Turn off shuffle or repeat':mismatch?'Waiting for original player':t.dueAt?(t.manual?'Ready · confirm':'Due · waiting for boundary'):t.manual?'Confirm when due':'Automatic')
+ const status=Date.now()-t.created>26*3600000?'Expired · play manually':t.sending?'Check queue before retrying':t.warning||(t.problem&&(t.manual?'Manual · confirm · ':'')+t.problem)||(t.kind==='end'&&state?.isShuffleEnabled||['one','smart'].includes(state?.repeatMode)?'Turn off shuffle or repeat':mismatch?'Waiting for original player':t.dueAt?(t.manual?'Ready · confirm':'Due · waiting for boundary'):t.manual?'Confirm when due':'Automatic')
  return {id:t.key,title:clip(t.name),label:clip(slotLabel(t),120),detail:clip((t.order?'#'+t.order+' in line · ':'')+status+' · '+t.mode+' · '+Math.min(t.songs.length,t.limit||196)+' tracks',290),
-  actions:[button('run','Play next'),button('preview','Preview'),button('remove','Remove')]}
+  actions:[active?button('preview','Preview'):button('run','Play next'),button('edit',active?'Close editor':'Edit'),button('remove','Remove')]}
 }
 function previewSection(c,state,slots,rows){
  const p=load(c,'preview6',null)
  if(!p||![...rows,...slots].some(t=>t.key===p.key))return null
  const old=!p.anchor||state?.track?.entryId!==p.anchor||Date.now()-p.at>=3600000
  const items=trackRows(p.songs.slice(0,5),[],'peek')
- items[0].actions=[button('preview','Preview again'),button('schedule','Set timing'),button(rows.some(t=>t.key===p.key)?'fadeDraft':'run','Play next')]
+ items[0].actions=[button('preview','Preview again'),button('edit',load(c,'editor',null)===p.key?'Close editor':'Edit'),button(rows.some(t=>t.key===p.key)?'fadeDraft':'run','Play next')]
  items[0].id=p.key
  return {type:'links',title:clip('Preview · '+p.name,120),detail:old?'Playback context changed. Preview again before playing.':clip(['No changes to playback',p.info,p.curve].filter(Boolean).join(' · '),298),items}
 }
 async function home(c){
  latestPreferences(c)
- const [s,catalog,player,q]=await Promise.all([
+ const [s,catalog,player,q,check]=await Promise.all([
   engine(c,'/status').catch(()=>null),library(c).then(list=>({list})).catch(e=>({list:[],error:e.message})),
-  call(c,'/player/state').catch(()=>null),call(c,'/play-queue').catch(()=>null)])
+  call(c,'/player/state').catch(()=>null),call(c,'/play-queue').catch(()=>null),automation(c)])
  const state=player?.state,slots=readPlan(c).sort(slotOrder),rows=drafts(c)
  if(state?.track?.entryId&&state.status==='playing'){dueSlots(slots,state);slots.sort(slotOrder)}
  const waiting=slots.filter(t=>t.dueAt&&!t.manual&&!t.sending&&!t.warning&&t.device===state?.device?.id)
  if(waiting.length>1)waiting.forEach((s,i)=>s.order=i+1)
+ const timing=schedulerMessage(c,state,slots,check)
  const actions=[button('reload','Refresh')]
- if(c.page!=='queue')actions.push(button('focus','Open queue'))
+ if(slots.length)actions.push(button('arm','Enable timers'))
  if(slots.length)actions.push(button('cancel','Clear schedule'))
  const sections=[]
+ const editing=[...slots,...rows].find(t=>t.key===load(c,'editor',null))
  const upcoming=playerRows(c,state,q?.queue)
  if(upcoming.items.length)sections.push({type:'links',title:'Up next',...upcoming})
  else sections.push(textSection('Up next',q?'No upcoming tracks reported by the player.':'Waiting for the player to sync.'))
- if(slots.length)sections.push({type:'links',title:'Scheduled',detail:'Play next wins. On ties, '+(c.userSettings?.priority==='relative'?'countdowns':'clock times')+' go first. Preview → Set timing to edit.',items:slots.map(t=>scheduleRow(t,state))})
+ if(slots.length)sections.push({type:'links',title:'Scheduled',detail:timing,items:slots.map(t=>scheduleRow(t,state,editing===t))})
+ if(editing?.kind)sections.push(slotForm(c,catalog.list,rows,editing))
  const preview=previewSection(c,state,slots,rows)
  if(preview)sections.push(preview)
- if(rows.length)sections.push({type:'links',title:'Saved for later',detail:'Preview tests a two-track smart transition without starting it.',items:rows.map(t=>({
-  id:t.key,title:clip(t.name),meta:'Draft',actions:[button('preview','Preview'),button('schedule','Schedule'),button('clear','Remove')]}))})
+ if(rows.length)sections.push({type:'links',title:'Saved for later',detail:'Choose Schedule to set a start here. Drafts never start automatically.',items:rows.map(t=>({
+  id:t.key,title:clip(t.name),meta:editing===t?'Editing':'Draft',detail:(t.mode||'smart')==='smart'?'Smart fade · up to '+(t.steps||2)+' bridges':t.mode,actions:[button('edit',editing===t?'Close editor':'Schedule'),button('preview','Preview'),button('clear','Remove')]}))})
+ if(editing&&!editing.kind)sections.push(slotForm(c,catalog.list,rows,editing))
  if(catalog.list.length)sections.push(slotForm(c,catalog.list,rows))
  else sections.push(textSection('Add a playlist',catalog.error?clip(catalog.error)+' · Refresh to retry.':'Open a playlist and choose Add to Party Queue.'))
- if(s?.link&&c.user.role==='admin'){
-  sections.push({type:'links',title:'Guest access',items:[{id:'guest',title:'Open this address for the QR code',detail:clip(s.link,300),actions:[button('close','Close requests')]}]})
+ if(canHost(c,s)&&s?.guests&&catalog.list.length&&!s?.link)sections.push({type:'form',id:'guests',title:'Guest requests',detail:'Share up to 500 playable tracks from one playlist. You approve each request.',actionId:'slot',submitLabel:'Open guest requests',fields:[slotForm(c,catalog.list,rows).fields[0]]})
+ if(s?.link&&canHost(c,s)){
+  sections.push({type:'links',title:'Guest access',detail:'Anyone with the link can request music for 12 hours. Refresh to see votes.',items:[{id:'guest',title:'Open this address to show the QR code',detail:clip(s.link+(s.multiHost?'#qr':''),300),actions:[button('close','Close requests')]}]})
   if(s.requests.length){
    sections.push({type:'links',title:'Guest requests',items:s.requests.slice(0,50).map(t=>({
     id:String(t.id),title:clip(t.name),meta:'ID '+t.id+' · '+t.votes+' votes',
@@ -804,21 +1192,21 @@ async function home(c){
    sections.push({type:'links',items:[{id:'chain',title:'Multiple requests',actions:[button('accept','Set order')]}]})
   }
  }
- const a=load(c,'a',{}),b=load(c,'lastTarget',{})
- if(a.name&&b.name||load(c,'template',null))sections.push({type:'links',title:'Playlist pair',items:[{id:'pair',title:clip((a.name||'Player queue')+' → '+(b.name||'Target')),actions:[button('saveplan','Save pair'),button('restore','Load pair')]}]})
+ sections.push(...lbSections(c))
  const note=load(c,'notice6',''),profile=load(c,'measurements',{})
- const status=!c.settings?.sidecar?'Off · native mode':!s?'Unreachable':s.music?'Connected · music folder readable':'Connected · check music folder'
+ const status=!c.settings?.sidecar?'Off · native mode':!s?'Check container and pairing code':s.music?'Connected · music folder readable':'Connected · check music folder'
  sections.push({type:'text',title:'Session',items:[
   {label:'Party Engine',value:status},
   {label:'Local samples',value:c.userSettings?.samples===false?'Off':Object.keys(profile).length+' cached · FFmpeg'},
-  {label:'Timers',value:c.userSettings?.manual||!c.settings?.timerKey?'Confirm when due · no API key needed':'Automatic for the linked host only. Other accounts confirm when due.'},
+  {label:'Timers',value:timing},
   ...(note?[{label:'Last action',value:note}]:[])]})
  return {header:{title:'Party Mode',label:state?.status==='playing'?'NOW PLAYING':state?.status==='paused'?'PAUSED':'QUEUE',
   detail:state?.track?clip(title(state.track)):'Choose a playlist to get started.',actions},sections}
 }
 async function moderate(c,action){
- if(c.user.role!=='admin')throw Error('Host access required.')
- const {requests:pending}=await engine(c,'/status')
+ const room=await engine(c,'/status')
+ if(!canHost(c,room)||!room.link)throw Error('Host access required.')
+ const pending=room.requests
  const ids=action==='accept'?[...new Set(c.values.ids.split(',').map(Number))]:[Number(c.itemId)]
  const songs=ids.map(id=>pending.find(t=>t.id===id))
  if(songs.some(t=>!t))return refresh('Requests changed. Please refresh.')
@@ -837,11 +1225,11 @@ async function moderate(c,action){
  return refresh(action==='reject'?'Declined':'Requests queued.')
 }
 const handlers={
- slot,remove,preview,run:runSlot,focus:()=>({destination:{type:'page',page:'queue'},message:'Queue opened',refresh:'page'}),
+ syncBrainz,edit,slot,remove,preview,run:runSlot,arm,
  reload:()=>refresh('Queue refreshed'),
  clear(c){discard(c,c.itemId);return refresh('Draft removed.')},
  fade,target:c=>addDraft(c,c.playlist),schedule,
- fadeDraft:c=>fade({...c,playlist:draftById(c)}),
+ fadeDraft:c=>{const d=draftById(c);return submit({...c,playlist:d},{timing:'now',mode:d.mode||'smart',steps:d.steps||2})},
  async insert(c){
   const m=await requests(c,c.tracks.map(t=>({...t,id:Number(t.id),duration:t.durationMs})),c.values?.after==='radio')
   const out=result(m.songs)
@@ -851,19 +1239,7 @@ const handlers={
   return {...out,refresh:'page'}
  },
  cancel(c){writePlan(c,[]);notice(c,'Schedule cleared. Player queue and drafts unchanged.');return refresh('Schedule cleared.')},
- saveplan(c){
-  const a=load(c,'a',{}),b=load(c,'lastTarget',{})
-  if(!a.songs||!b.songs)throw Error('Select a source and target first.')
-  save(c,'template',{a,b})
-  return refresh('Playlist pair saved.')
- },
- restore(c){
-  const t=load(c,'template',null)
-  if(!t?.b?.id)return refresh('Save a playlist pair first.')
-  addDraft(c,t.b);save(c,'a',t.a)
-  return refresh('Pair loaded. Active slots are unchanged.')
- },
- async close(c){await engine(c,'/close');return refresh('Guest access closed')}
+ async close(c){if(!canHost(c,await engine(c,'/status')))throw Error('Host access required.');await engine(c,'/close');return refresh('Guest access closed')}
 }
 for(const id of ['accept','approve','reject','radio'])handlers[id]=c=>moderate(c,id)
 const wrap=f=>async c=>{
@@ -876,7 +1252,7 @@ export default {
   const s=await engine({...c,user:{id:0}},'/status')
   return {message:'Engine connected · Music readable: '+Boolean(s.music)+' · Guests: '+Boolean(s.guests)+' · Last.fm configured: '+Boolean(s.online)}
  },
- events:{'playback.changed':c=>{const until=Date.now()+8700;return serial(c,()=>tick({...c,until},c))}},
+ events:{'playback.changed':c=>{const until=Date.now()+8700;return serial(c,()=>tick({...c,until,event:'playback.changed'},c))}},
  actions:Object.fromEntries(Object.entries(handlers).map(([id,f])=>[id,wrap(f)])),
  page:home
 }

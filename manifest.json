@@ -2,7 +2,7 @@
   "id": "party-mode",
   "name": "Party Mode",
   "api": 2,
-  "version": "0.6.0-beta.1",
+  "version": "0.6.0-beta.5",
   "description": "Plan sets, preview musical bridges and handle overlapping requests without interrupting the current song.",
   "requires": [
     "homePages",
@@ -18,7 +18,8 @@
   "uses": [
     "Playback and selected playlists",
     "Optional companion on the local Docker network",
-    "Optional short local audio samples through the Aurral player API"
+    "Optional short local audio samples through the Aurral player API",
+    "Opt-in ListenBrainz metadata and public discovery playlists"
   ],
   "pages": {
     "home": {
@@ -66,7 +67,7 @@
     {
       "id": "accept",
       "target": "page",
-      "admin": true,
+      "admin": false,
       "label": "Queue requests",
       "fields": [
         {
@@ -96,7 +97,7 @@
     {
       "id": "close",
       "target": "page",
-      "admin": true,
+      "admin": false,
       "label": "Close guest access"
     },
     {
@@ -114,29 +115,17 @@
       "id": "reject",
       "label": "Decline",
       "target": "page",
-      "admin": true
+      "admin": false
     },
     {
       "id": "approve",
       "label": "Queue next",
       "target": "page",
-      "admin": true
+      "admin": false
     },
     {
       "id": "radio",
       "label": "With radio",
-      "target": "page",
-      "admin": true
-    },
-    {
-      "id": "saveplan",
-      "label": "Save pair",
-      "target": "page",
-      "admin": false
-    },
-    {
-      "id": "restore",
-      "label": "Load pair",
       "target": "page",
       "admin": false
     },
@@ -156,9 +145,13 @@
       "target": "page"
     },
     {
-      "id": "focus",
-      "label": "Open queue",
-      "target": "page"
+      "id": "arm",
+      "label": "Enable timers",
+      "target": "page",
+      "confirm": {
+        "title": "Enable automatic transitions?",
+        "message": "Activate eligible slots for this player, including manual slots. A due transition may be queued immediately."
+      }
     },
     {
       "id": "clear",
@@ -261,6 +254,16 @@
       "id": "run",
       "target": "page",
       "label": "Play next"
+    },
+    {
+      "id": "edit",
+      "target": "page",
+      "label": "Edit schedule"
+    },
+    {
+      "id": "syncBrainz",
+      "target": "page",
+      "label": "Sync ListenBrainz"
     }
   ],
   "playerControl": true,
@@ -273,8 +276,15 @@
       "help": "Requires party-engine on the same Docker network. Enables guest requests and additional analysis."
     },
     {
+      "key": "guestHosts",
+      "label": "Allow all listeners to host guest requests",
+      "type": "boolean",
+      "default": true,
+      "help": "Each signed-in account controls its own room. Requires the multi-user Party Engine."
+    },
+    {
       "key": "timerKey",
-      "label": "Optional automation · host account API key",
+      "label": "Automatic timers · host personal API key",
       "type": "password",
       "help": "Only for one designated listener. Use that listener’s personal key, never a system key. This grants account permissions. Manual scheduling needs no key."
     },
@@ -307,13 +317,20 @@
     },
     {
       "key": "pair",
-      "label": "Optional Party Engine pairing code",
+      "label": "Party Engine pairing code",
       "type": "password",
-      "help": "Match the value in party-config/pair.key if configured."
+      "help": "Paste the contents of pair.key from the private NAS package here."
     }
   ],
   "test": true,
   "personalSettings": [
+    {
+      "key": "matchStart",
+      "label": "Match the first track to the current vibe",
+      "type": "boolean",
+      "default": true,
+      "help": "Smart fade can move one matching track to the front. The rest keep their order."
+    },
     {
       "key": "limit",
       "type": "number",
@@ -372,6 +389,19 @@
           "value": "cool"
         }
       ]
+    },
+    {
+      "key": "listenbrainz",
+      "label": "Use ListenBrainz tags for smart transitions",
+      "type": "boolean",
+      "default": false,
+      "help": "Compare tags on both sides of a transition using recording IDs. No username or listening history required."
+    },
+    {
+      "key": "lbSource",
+      "type": "text",
+      "label": "ListenBrainz username or public playlist URL",
+      "help": "Optional. Use Sync in Party Mode after saving. Never enter a token."
     }
   ]
 }
