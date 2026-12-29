@@ -2,8 +2,8 @@
   "id": "party-mode",
   "name": "Party Mode",
   "api": 2,
-  "version": "0.5.0-beta.3",
-  "description": "Plan playlist changes, queue requests and preview transitions in Party Mode.",
+  "version": "0.6.0-beta.1",
+  "description": "Plan sets, preview musical bridges and handle overlapping requests without interrupting the current song.",
   "requires": [
     "homePages",
     "pages",
@@ -11,12 +11,14 @@
     "actionForms",
     "userAccess",
     "playbackEvents",
-    "playerControl"
+    "playerControl",
+    "personalSettings"
   ],
   "userAccess": true,
   "uses": [
     "Playback and selected playlists",
-    "Optional companion on the local Docker network"
+    "Optional companion on the local Docker network",
+    "Optional short local audio samples through the Aurral player API"
   ],
   "pages": {
     "home": {
@@ -29,14 +31,14 @@
   ],
   "actions": [
     {
-      "id": "source",
+      "id": "fade",
       "target": "playlist",
-      "label": "Party Mode · Set as source"
+      "label": "Smart Fade to Playlist"
     },
     {
       "id": "target",
       "target": "playlist",
-      "label": "Party Mode · Set as target playlist"
+      "label": "Add to Party Queue"
     },
     {
       "id": "insert",
@@ -60,12 +62,6 @@
           ]
         }
       ]
-    },
-    {
-      "id": "invite",
-      "target": "playlist",
-      "admin": true,
-      "label": "Party Mode · Open guest requests"
     },
     {
       "id": "accept",
@@ -107,7 +103,12 @@
       "id": "cancel",
       "label": "Clear schedule",
       "target": "page",
-      "admin": false
+      "admin": false,
+      "confirm": {
+        "title": "Clear the schedule?",
+        "message": "Removes pending slots. Drafts and already queued tracks stay in place.",
+        "destructive": true
+      }
     },
     {
       "id": "reject",
@@ -141,7 +142,7 @@
     },
     {
       "id": "slot",
-      "label": "Add slot",
+      "label": "Add a playlist",
       "target": "page"
     },
     {
@@ -161,8 +162,105 @@
     },
     {
       "id": "clear",
-      "label": "Clear selection",
+      "label": "Remove draft",
       "target": "page"
+    },
+    {
+      "id": "fadeDraft",
+      "target": "page",
+      "label": "Fade next"
+    },
+    {
+      "id": "schedule",
+      "target": "page",
+      "label": "Schedule playlist",
+      "fields": [
+        {
+          "type": "select",
+          "key": "timing",
+          "label": "Start",
+          "options": [
+            {
+              "value": "clock",
+              "label": "At a specific time"
+            },
+            {
+              "value": "delay",
+              "label": "In a few minutes"
+            },
+            {
+              "value": "count",
+              "label": "After a number of tracks"
+            },
+            {
+              "value": "end",
+              "label": "After the current queue’s last track"
+            },
+            {
+              "value": "now",
+              "label": "After this track"
+            }
+          ],
+          "default": "clock"
+        },
+        {
+          "key": "amount",
+          "label": "Time, minutes or track count",
+          "type": "text",
+          "placeholder": "22:30, 30 or 3",
+          "help": "Use Berlin time (24 h). Counts include the playing track. Leave blank for queue end or after this track."
+        },
+        {
+          "type": "select",
+          "key": "mode",
+          "label": "Transition",
+          "options": [
+            {
+              "value": "smart",
+              "label": "Smart"
+            },
+            {
+              "value": "soft",
+              "label": "Soft"
+            },
+            {
+              "value": "direct",
+              "label": "Direct"
+            }
+          ],
+          "default": "smart"
+        },
+        {
+          "type": "select",
+          "key": "steps",
+          "label": "Smart bridge length",
+          "options": [
+            {
+              "value": "1",
+              "label": "1 track"
+            },
+            {
+              "value": "2",
+              "label": "Up to 2"
+            },
+            {
+              "value": "3",
+              "label": "Up to 3"
+            }
+          ],
+          "default": "2"
+        }
+      ]
+    },
+    {
+      "id": "preview",
+      "target": "page",
+      "label": "Preview transition"
+    },
+    {
+      "id": "run",
+      "target": "page",
+      "label": "Play next"
     }
   ],
   "playerControl": true,
@@ -176,9 +274,9 @@
     },
     {
       "key": "timerKey",
-      "label": "Personal API key for scheduled changes",
+      "label": "Optional automation · host account API key",
       "type": "password",
-      "help": "Optional. Use the host’s personal key, not the system key. Grants account permissions. Used only on the local Aurral server."
+      "help": "Only for one designated listener. Use that listener’s personal key, never a system key. This grants account permissions. Manual scheduling needs no key."
     },
     {
       "key": "scan",
@@ -214,5 +312,66 @@
       "help": "Match the value in party-config/pair.key if configured."
     }
   ],
-  "test": true
+  "test": true,
+  "personalSettings": [
+    {
+      "key": "limit",
+      "type": "number",
+      "label": "Maximum tracks per playlist",
+      "default": 196,
+      "min": 1,
+      "max": 196,
+      "step": 1
+    },
+    {
+      "key": "samples",
+      "type": "boolean",
+      "label": "Measure short audio samples",
+      "default": true,
+      "help": "Uses local FFmpeg for individual transition candidates. Caches measurements and selected music tags per listener."
+    },
+    {
+      "key": "priority",
+      "type": "select",
+      "label": "When two slots are due together",
+      "default": "clock",
+      "options": [
+        {
+          "label": "Fixed clock time first",
+          "value": "clock"
+        },
+        {
+          "label": "Minutes and track counts first",
+          "value": "relative"
+        }
+      ]
+    },
+    {
+      "key": "manual",
+      "type": "boolean",
+      "label": "Always ask before playing a timed slot",
+      "default": false,
+      "help": "Without a matching automation key, scheduled slots always wait for your confirmation."
+    },
+    {
+      "key": "strength",
+      "type": "select",
+      "label": "Energy direction",
+      "default": "smooth",
+      "options": [
+        {
+          "label": "Follow the destination",
+          "value": "smooth"
+        },
+        {
+          "label": "Build energy",
+          "value": "rise"
+        },
+        {
+          "label": "Wind down",
+          "value": "cool"
+        }
+      ]
+    }
+  ]
 }
